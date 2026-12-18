@@ -233,3 +233,53 @@ test('water hazards sit below the ground round them: no water on dry land, no la
     }
   }
 });
+
+test('every hole is designed, and no two holes are alike', () => {
+  const seen = new Map();
+  for (const course of COURSES) {
+    const names = new Set();
+    course.holes.forEach((spec, i) => {
+      const id = `${course.id} #${i + 1}`;
+      assert.ok(spec.name && !names.has(spec.name), `${id}: needs its own name`);
+      names.add(spec.name);
+      assert.ok(Array.isArray(spec.turn), `${id}: needs a designed routing (turn)`);
+      // A fingerprint of the layout: par, length, routing, hazards and green.
+      const key = JSON.stringify([spec.par, Math.round(spec.len / 15), spec.turn.map(([s, d]) => [Math.round(s / 40), Math.round(d / 10)]),
+        (spec.haz || []).map((f) => f.k).sort(), spec.water || '', spec.ocean || '', spec.green?.w, spec.green?.d]);
+      assert.ok(!seen.has(key), `${id} looks just like ${seen.get(key)}`);
+      seen.set(key, id);
+    });
+  }
+});
+
+test('every hole is playable: hazards clear of greens and tees, carries within reach, greens reachable in regulation', () => {
+  const dry = new Set([S.TEE, S.FAIRWAY, S.ROUGH, S.DEEP, S.GREEN, S.FRINGE, S.WASTE]);
+  for (const { id, h } of allHoles('TEST')) {
+    const edge = (e, k) => { const c = Math.cos(e.rot), s = Math.sin(e.rot), lx = Math.cos(k) * e.a, lz = Math.sin(k) * e.b; return [e.x + lx * c + lz * s, e.z - lx * s + lz * c]; };
+    const fr = h.fringe, out = (x, z) => (ellipseQ(fr, x, z) - 1) * Math.min(fr.a, fr.b);
+    for (const w of h.waters) for (let k = 0; k < 48; k++) {
+      const [x, z] = edge(w, (k / 48) * Math.PI * 2);
+      assert.ok(out(x, z) > 2, `${id}: water within 2 yards of the green`);
+      assert.ok(Math.hypot(x, z) > 25, `${id}: water by the tee`);
+    }
+    for (const bk of h.bunkers) for (let k = 0; k < 32; k++) {
+      const [x, z] = edge(bk, (k / 32) * Math.PI * 2);
+      assert.ok(out(x, z) > 0.8, `${id}: bunker cuts into the fringe`);
+    }
+    // Hop down the line: the tee shot can land up to 240 yards out, later shots 215, always on
+    // dry ground. The green must come within reach in par - 2 shots (1 on a par 3).
+    const gs = h.length - h.green.b;
+    let s = 0, shots = 0;
+    while (s < gs && shots < 6) {
+      const reach = shots ? 215 : h.par === 3 ? 235 : 240;
+      let best = -1;
+      for (let t = Math.min(h.length, s + reach); t > s + 20; t -= 2) {
+        const p = h.at(t);
+        if (dry.has(h.surface(p.x, p.z))) { best = t; break; }
+      }
+      assert.ok(best > 0, `${id}: no dry landing within reach of ${Math.round(s)} yards`);
+      s = best; shots++;
+    }
+    assert.ok(shots <= Math.max(1, h.par - 2), `${id}: green takes ${shots} shots to reach`);
+  }
+});

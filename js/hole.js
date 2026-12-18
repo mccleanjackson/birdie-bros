@@ -30,6 +30,15 @@ export function ellipseIn(e, x, z) {
   return (1 - q) / gq;
 }
 
+/** Smooth interpolation through [[x, y], ...] (sorted by x), held flat past either end. */
+function interp(pts, x) {
+  if (x <= pts[0][0]) return pts[0][1];
+  for (let i = 1; i < pts.length; i++) {
+    if (x <= pts[i][0]) return lerp(pts[i - 1][1], pts[i][1], smoothstep(pts[i - 1][0], pts[i][0], x));
+  }
+  return pts[pts.length - 1][1];
+}
+
 function chaikin(pts, iters) {
   for (let k = 0; k < iters; k++) {
     const out = [pts[0]];
@@ -78,7 +87,34 @@ export function buildHole(course, index, pinCode = '', weather = null) {
   // ---- Centerline ----
   const ang = range(rand, 0.42, 0.56);
   let ctrl;
-  if (spec.shape === 'left' || spec.shape === 'right') {
+  if (spec.turn) {
+    // A designed routing: the line runs straight from the tee and turns by `deg` (+ = left) at
+    // `s` yards, bending over `r` yards either side of the corner (small r = a sharp dogleg).
+    // The smoothed line cuts its corners, so the segments are scaled until it measures `len`.
+    const build = (k) => {
+      const pts = [{ x: 0, z: 0 }];
+      let x = 0, z = 0, hd = 0, s = 0;
+      const go = (d) => { x += Math.sin(hd) * d; z += Math.cos(hd) * d; pts.push({ x, z }); };
+      spec.turn.forEach(([ts, deg, r = 55], i) => {
+        const next = spec.turn[i + 1]?.[0] ?? len;
+        const rr = Math.min(r, (ts - s) * 0.9, (next - ts) * 0.45);
+        go((ts - s - rr) * k);   // straight on to where the bend starts
+        go(rr * k);              // the corner
+        hd += deg * Math.PI / 180;
+        go(rr * k);              // out of the bend on the new line
+        s = ts + rr;
+      });
+      go(Math.max(10, (len - s) * k));
+      return pts;
+    };
+    let k = 1;
+    for (let it = 0; it < 4; it++) {
+      ctrl = build(k);
+      const Lt = resample(chaikin(ctrl, 4), 3);
+      k *= len / Lt[Lt.length - 1].s;
+    }
+    ctrl = build(k);
+  } else if (spec.shape === 'left' || spec.shape === 'right') {
     const dir = spec.shape === 'left' ? 1 : -1; // +x is the golfer's left
     const s1 = par === 5 ? len * 0.55 : Math.min(245, len * 0.62);
     const a = dir * ang;
@@ -103,19 +139,38 @@ export function buildHole(course, index, pinCode = '', weather = null) {
   const endRot = Math.atan2(end.x - pre.x, end.z - pre.z); // heading at the green
 
   // ---- Widths ----
+  // spec.fw: the fairway's full width, or a profile [[s, width], ...] (yards) so a fairway can
+  // pinch at the landing zone or open out short of the green.
   const fwBase = par === 3 ? 26 : desert ? range(rand, 28, 34) : links ? range(rand, 34, 41) : range(rand, 32, 40);
   const fwPhase = rand() * 6.28;
-  const halfFw = (s) => (fwBase / 2) * (1 + 0.14 * Math.sin(s / 45 + fwPhase));
+  const fwProf = Array.isArray(spec.fw) ? spec.fw : null;
+  const fwW = (s) => {
+    if (!fwProf) return spec.fw ?? fwBase;
+    if (s <= fwProf[0][0]) return fwProf[0][1];
+    for (let i = 1; i < fwProf.length; i++) {
+      const [s1, w1] = fwProf[i];
+      if (s <= s1) { const [s0, w0] = fwProf[i - 1]; return lerp(w0, w1, smoothstep(s0, s1, s)); }
+    }
+    return fwProf[fwProf.length - 1][1];
+  };
+  const wob = spec.fw != null ? 0.08 : 0.14;
+  const halfFw = (s) => (fwW(s) / 2) * (1 + wob * Math.sin(s / 45 + fwPhase));
   // Links: a short strip of rough, then wispy fescue out to the dunes.
-  const roughW = desert ? 7 : seaside ? 12 : links ? 8 : 15;
-  const corridor = desert ? 82 : links ? 80 : 74;
+  const roughW = spec.rough ?? (desert ? 7 : seaside ? 12 : links ? 8 : 15);
+  const corridor = spec.cor ?? (desert ? 82 : links ? 80 : 74);
 
   // ---- Green ----
+  // spec.green: { w: width across, d: depth along the line (yards), ang: turned this many
+  // degrees off the line of play, raise: set up on a plateau, bowl: sunk in a ring of mounds,
+  // style: 'tier' | 'spine' | 'plain', front: a false front (true / false) }.
+  const gs = spec.green || {};
   const gScale = (par === 3 ? 0.85 : 1) * (links ? 1.12 : 1);
   const green = {
-    x: end.x, z: end.z, rot: endRot,
+    x: end.x, z: end.z, rot: endRot + (gs.ang || 0) * Math.PI / 180,
     a: range(rand, 15, 19.5) * gScale, b: range(rand, 17.5, 23.5) * gScale,
   };
+  if (gs.w) green.a = gs.w / 2;
+  if (gs.d) green.b = gs.d / 2;
   // Greens tilt back-to-front (the high side away from the fairway), like real ones: on its
   // own the tilt lifts the back of a big green well over half a yard above its front.
   const tiltU = rand();
@@ -132,7 +187,7 @@ export function buildHole(course, index, pinCode = '', weather = null) {
   const cRand = mulberry32(hashSeed(course.seed, index, 'contour', 2));
   green.features = [];
   // Green-local (across, along the line of play) to world offsets from the green's centre.
-  const ca = Math.cos(endRot), sa = Math.sin(endRot);
+  const ca = Math.cos(green.rot), sa = Math.sin(green.rot);
   const toW = (across, along) => ({ x: across * ca + along * sa, z: -across * sa + along * ca });
   const nSwell = 2 + (cRand() < 0.6 ? 1 : 0);
   for (let i = 0; i < nSwell; i++) {
@@ -156,7 +211,8 @@ export function buildHole(course, index, pinCode = '', weather = null) {
   }
   // A ridge direction within ~35 degrees of the line of play, pointing to the back of the green.
   const backDir = (spread) => { const a = endRot + (cRand() - 0.5) * spread; return { dx: Math.sin(a), dz: Math.cos(a) }; };
-  const style = cRand();
+  let style = cRand();
+  if (gs.style) style = { tier: 0.2, spine: 0.5, plain: 0.9 }[gs.style] ?? style;
   if (style < 0.42) {
     // A tier: a curving step up to a back (or side) level.
     const d = cRand() < 0.75 ? backDir(1.2) : (() => { const a = endRot + (cRand() < 0.5 ? 1 : -1) * Math.PI / 2; return { dx: Math.sin(a), dz: Math.cos(a) }; })();
@@ -166,7 +222,8 @@ export function buildHole(course, index, pinCode = '', weather = null) {
     const a = endRot + (cRand() - 0.5) * 2.2;
     green.features.push({ type: 'spine', dx: Math.cos(a), dz: -Math.sin(a), off: range(cRand, -3, 3), h: range(cRand, 0.4, 0.55), w: range(cRand, 4.5, 6) });
   }
-  if (cRand() < 0.35) {
+  const ffRoll = cRand();
+  if (gs.front ?? ffRoll < 0.35) {
     // A false front: the first few yards fall away toward the fairway; come up short and it rolls back off.
     const d = backDir(0.4);
     green.features.push({ type: 'tier', ...d, off: -green.b + range(cRand, 5, 6.5), h: range(cRand, 0.3, 0.4), w: range(cRand, 3.2, 4), bend: 0 });
@@ -223,17 +280,37 @@ export function buildHole(course, index, pinCode = '', weather = null) {
       for (const [x, z] of pts) { const [gx, gz] = reliefGrad(x, z); m = Math.max(m, Math.hypot(gx, gz)); }
       return m;
     };
-    // The tilt alone may be a good part of the slope; bisect the contour scale.
-    let lo = 0.2, hi = 3;
-    for (let k = 0; k < 18; k++) {
-      green.scale = (lo + hi) / 2;
-      if (maxSlope() > target) hi = green.scale; else lo = green.scale;
+    // The tilt alone may be a good part of the slope; bisect the contour scale. On a small or
+    // shallow green that can leave the surface too flat to read (under ~0.9 yards of rise and
+    // fall): then tip it a little more and scale again.
+    const rise = () => {
+      let a = Infinity, b = -Infinity;
+      for (const [x, z] of pts) { const y = greenRelief(x, z); a = Math.min(a, y); b = Math.max(b, y); }
+      return b - a;
+    };
+    for (let pass = 0; pass < 5; pass++) {
+      let lo = 0.2, hi = 3;
+      for (let k = 0; k < 18; k++) {
+        green.scale = (lo + hi) / 2;
+        if (maxSlope() > target) hi = green.scale; else lo = green.scale;
+      }
+      green.scale = lo;
+      if (rise() >= 0.9) break;
+      green.tilt.x *= 1.22; green.tilt.z *= 1.22;
     }
-    green.scale = lo;
   }
 
-  const fwStart = par === 3 ? L - green.b - 32 : desert ? 115 : 32;
-  const fwEnd = L - green.b + 2;
+  // Fairway runs: spec.runs [[s0, s1], ...] in yards from the tee (s1 null = up to the green),
+  // so a fairway can start beyond a carry, or stop at a hazard and pick up again past it.
+  // Between runs is rough, or waste (spec.gap 'waste', the desert's default).
+  const gFront = L - green.b + 2;
+  const runs = spec.runs
+    ? spec.runs.map(([a, b]) => [a, b == null ? gFront : Math.min(b, gFront)])
+    : [[par === 3 ? L - green.b - 32 : desert ? 115 : 32, gFront]];
+  const fwStart = runs[0][0];
+  const fwEnd = runs[runs.length - 1][1];
+  const onFw = (s) => { for (const r of runs) if (s >= r[0] && s <= r[1]) return true; return false; };
+  const gapWaste = (spec.gap ?? (desert ? 'waste' : 'rough')) === 'waste';
 
   // ---- Pin ----
   // Candidates come in random order (from the round code). Round each one the local lean is
@@ -349,6 +426,49 @@ export function buildHole(course, index, pinCode = '', weather = null) {
   const waters = [];
   let island = null;
 
+  // Designed features (spec.haz). Each sits on the hole's line: `s` yards from the tee or `e`
+  // yards from the green's centre (negative = short of it, positive = past it), `o` yards to
+  // the left (+) or right (-) of the line; `a` is its half-width across the line, `b` its
+  // half-length along it, `r` turns it (degrees). Kinds:
+  //   pond   water;  sea  an inlet of the ocean (open to the sea, cliffs round it)
+  //   bunker sand (a pot bunker on links);  waste  sandy waste ground, `depth` sinks it into a
+  //   wash or canyon, `rocks` scatters that many rocks and cacti in it
+  //   pad    an extra patch of fairway (a second, riskier fairway; a desert landing area)
+  //   tree   a lone specimen tree (`kind`, `sc` scale) standing in the line of play
+  const DEG = Math.PI / 180;
+  function atX(s) {
+    if (s >= 0 && s <= L) return at(s);
+    const p = at(s < 0 ? 0 : L), d = s < 0 ? s : s - L;
+    return { x: p.x + p.dx * d, z: p.z + p.dz * d, dx: p.dx, dz: p.dz };
+  }
+  function place(f) {
+    const p = atX(f.e != null ? L + f.e : f.s), l = leftOf(p), o = f.o || 0;
+    return { x: p.x + l.x * o, z: p.z + l.z * o, rot: Math.atan2(p.dx, p.dz) + (f.r || 0) * DEG };
+  }
+  const pads = [], wastes = [], specimens = [], hazBunkers = [];
+  for (const f of spec.haz || []) {
+    const q = place(f);
+    const e = { x: q.x, z: q.z, rot: q.rot, a: f.a ?? 10, b: f.b ?? 10 };
+    if (f.k === 'pond' || f.k === 'sea') waters.push({ ...e, sea: f.k === 'sea' && !!spec.ocean, bank: f.k === 'sea' ? 1.3 : 0.55 });
+    else if (f.k === 'pad') pads.push(e);
+    else if (f.k === 'waste') wastes.push({ ...e, depth: f.depth || 0, rocks: f.rocks || 0 });
+    else if (f.k === 'bunker') hazBunkers.push(e);
+    else if (f.k === 'tree') specimens.push({ x: q.x, z: q.z, kind: f.kind, sc: f.sc || 1.2 });
+  }
+  /** pathInfo plus `e`: the distance from the line counting extra fairway pads as part of it. */
+  function lat(x, z) {
+    const pi = pathInfo(x, z);
+    let e = pi.d;
+    if (pads.length) {
+      const hw = halfFw(pi.s);
+      for (const p of pads) { const o = hw + ellipseOut(p, x, z); if (o < e) e = o; }
+    }
+    pi.e = e;
+    return pi;
+  }
+  const inPad = (x, z) => { for (const p of pads) if (ellipseQ(p, x, z) < 1) return true; return false; };
+  const wasteQ = (x, z) => { let q = Infinity; for (const w of wastes) q = Math.min(q, ellipseQ(w, x, z)); return q; };
+
   // A burn (links): a narrow, meandering creek right across the hole, out into the dunes on
   // either side. A polyline with a width at each point (tapering to nothing at its ends); the
   // channel is carved analytically (burnCarve) and drawn by its own fine mesh.
@@ -371,6 +491,7 @@ export function buildHole(course, index, pinCode = '', weather = null) {
       const pi = pathInfo(q.x, q.z);
       if (pi.d > corridor + 26) return false;
       if (pi.d < halfFw(pi.s) + roughW + 12 && Math.abs(pi.s - s0) > 30) return false;
+      for (const w of waters) if (ellipseQ(w, q.x, q.z) < 1.5) return false;
       return ellipseOut(green, q.x, q.z) > 24 && Math.hypot(q.x, q.z) > 30;
     };
     const reach = [];
@@ -426,33 +547,59 @@ export function buildHole(course, index, pinCode = '', weather = null) {
     return Math.hypot(bk.x, bk.z) > 40;
   };
 
-  // Greenside bunkers.
+  // Greenside bunkers: spec.gb lists them by where they sit round the green, in degrees
+  // (0 = behind it, 180 = short of it, + = left), each a number or [deg, length, depth]
+  // scales; without it, a random few. A bunker's near edge sits just off the fringe.
+  const gbList = spec.gb ? spec.gb.map((g) => (Array.isArray(g) ? g : [g])) : null;
   const gAngles = shuffle(rand, [2.4, -2.4, 1.6, -1.6, 0.4, -0.5, 3.14]);
-  const nGreenside = Math.min(spec.bunkers, par === 3 ? (links ? 4 : 3) : links ? 3 : 2);
+  const nGreenside = gbList ? gbList.length : Math.min(spec.bunkers || 0, par === 3 ? (links ? 4 : 3) : links ? 3 : 2);
+  const clearOfFringe = (bk, m) => {
+    for (let k = 0; k < 24; k++) {
+      const t = (k / 24) * Math.PI * 2, c = Math.cos(bk.rot), sn = Math.sin(bk.rot);
+      const lx = Math.cos(t) * bk.a * 1.12, lz = Math.sin(t) * bk.b * 1.12;
+      if (ellipseOut(fringe, bk.x + lx * c + lz * sn, bk.z - lx * sn + lz * c) < m) return false;
+    }
+    return true;
+  };
   for (let i = 0; i < nGreenside; i++) {
-    const a = gAngles[i] + endRot; // angle from green center, 0 = beyond the green
+    const [gd, gl = 1, gdp = 1] = gbList ? gbList[i] : [gAngles[i] * 180 / Math.PI];
+    const a = gd * DEG + endRot; // angle from green center, 0 = beyond the green
     const ux = Math.sin(a), uz = Math.cos(a);
     // Radius of the green ellipse in this direction (approximate).
-    const la = a - endRot;
+    const la = a - green.rot;
     const rad = 1 / Math.hypot(Math.sin(la) / green.a, Math.cos(la) / green.b);
-    // Its near edge sits just off the fringe (never cutting into it), lip and all.
+    let bk;
     if (links) {
       // A deep, round pot bunker with its steep, stacked-turf face toward the green.
-      const gap = rand(), r = range(rand, 2.9, 3.9), rb = r * range(rand, 0.85, 1);
+      const gap = rand(), r = range(rand, 2.9, 3.9) * gl, rb = r * range(rand, 0.85, 1);
       const off = rad + 2.5 + 1.6 + r + gap * 2;
-      const bk = { x: green.x + ux * off, z: green.z + uz * off, a: r, b: rb, rot: a, pot: true, fx: -ux, fz: -uz };
-      if (potOk(bk)) bunkers.push(bk);
-      continue;
+      bk = { x: green.x + ux * off, z: green.z + uz * off, a: r, b: rb, rot: a, pot: true, fx: -ux, fz: -uz };
+    } else {
+      const gap = rand(), ba = range(rand, 6, 9) * gl, bb = range(rand, 3.5, 5) * gdp;
+      const off = rad + 2.5 + 1.8 + bb + gap * 1.5;
+      bk = { x: green.x + ux * off, z: green.z + uz * off, a: ba, b: bb, rot: a };
     }
-    const gap = rand(), ba = range(rand, 6, 9), bb = range(rand, 3.5, 5);
-    const off = rad + 2.5 + 1.8 + bb + gap * 1.5;
-    bunkers.push({ x: green.x + ux * off, z: green.z + uz * off, a: ba, b: bb, rot: a });
+    // On a long or angled green the radius is only approximate: push it out until clear.
+    for (let k = 0; k < 30 && !clearOfFringe(bk, links ? 1.4 : 1.6); k++) { bk.x += ux * 0.5; bk.z += uz * 0.5; }
+    if (!links || potOk(bk)) bunkers.push(bk);
   }
-  // Fairway bunkers.
+  // Designed bunkers (spec.haz): cross bunkers, centreline bunkers, pots in the line.
+  for (const e of hazBunkers) {
+    if (links) {
+      // (nudged a little along the line if it would crowd another pot's mesh or the burn)
+      const r = Math.min(e.a, e.b, 4.2), fx = Math.sin(e.rot), fz = Math.cos(e.rot);
+      for (const n of [0, 2.5, -2.5, 5, -5, 7.5]) {
+        const bk = { x: e.x + fx * n, z: e.z + fz * n, a: r, b: r * 0.92, rot: e.rot, pot: true, fx, fz };
+        if (potOk(bk)) { bunkers.push(bk); break; }
+      }
+    } else bunkers.push({ x: e.x, z: e.z, a: e.a, b: e.b, rot: e.rot });
+  }
+  // Fairway bunkers (spec.fb of them, placed at random in the driving zone).
+  const nFw = spec.fb ?? (gbList ? 0 : Math.max(0, (spec.bunkers || 0) - nGreenside));
   if (links && par !== 3) {
     // Pot bunkers out in the driving zone and short of the green, some right in the fairway.
-    for (let i = nGreenside, k = 0; i < spec.bunkers && k < 40; k++) {
-      const s = clamp(range(rand, 175, 255) + (i - nGreenside) * 42 + range(rand, -12, 12), 110, L - 55);
+    for (let i = 0, k = 0; i < nFw && k < 40; k++) {
+      const s = clamp(range(rand, 175, 255) + i * 42 + range(rand, -12, 12), 110, L - 55);
       const p = at(s), l = leftOf(p);
       const off = (rand() < 0.5 ? 1 : -1) * halfFw(s) * range(rand, -0.3, 1.05);
       const r = range(rand, 2.9, 3.8);
@@ -461,34 +608,44 @@ export function buildHole(course, index, pinCode = '', weather = null) {
       bunkers.push(bk); i++;
     }
   }
-  for (let i = nGreenside; i < spec.bunkers && !links; i++) {
-    const s = clamp(range(rand, 205, 265) + (i - nGreenside) * 45, 120, L - 70);
-    if (par === 3) break;
+  for (let i = 0; i < nFw && !links && par !== 3; i++) {
+    const s = clamp(range(rand, 205, 265) + i * 45, 120, L - 70);
     const p = at(s), l = leftOf(p);
     const side = rand() < 0.5 ? 1 : -1;
     const off = side * (halfFw(s) + range(rand, -1, 4));
     bunkers.push({ x: p.x + l.x * off, z: p.z + l.z * off, a: range(rand, 4.5, 6.5), b: range(rand, 10, 15), rot: Math.atan2(p.dx, p.dz) });
   }
+  // Nearest the green first: the green's mesh is cut round the first few bunker patches.
+  bunkers.sort((p, q) => ellipseOut(green, p.x, p.z) - ellipseOut(green, q.x, q.z));
 
   if (spec.water === 'front') {
     const s = L - green.b - range(rand, 13, 17);
     const p = at(s);
-    waters.push({ x: p.x, z: p.z, a: range(rand, 26, 34), b: range(rand, 7, 9), rot: Math.atan2(p.dx, p.dz) });
+    waters.push({ x: p.x, z: p.z, a: range(rand, 26, 34), b: range(rand, 7, 9), rot: Math.atan2(p.dx, p.dz), bank: 0.55 });
   } else if (spec.water === 'left' || spec.water === 'right') {
     const s = L * range(rand, 0.5, 0.62);
     const p = at(s), l = leftOf(p);
     const side = spec.water === 'left' ? 1 : -1;
     const off = side * (halfFw(s) + 18);
-    waters.push({ x: p.x + l.x * off, z: p.z + l.z * off, a: 13, b: L * 0.2, rot: Math.atan2(p.dx, p.dz) });
+    waters.push({ x: p.x + l.x * off, z: p.z + l.z * off, a: 13, b: L * 0.2, rot: Math.atan2(p.dx, p.dz), bank: 0.55 });
   } else if (spec.water === 'cross') {
     const s = L * range(rand, 0.48, 0.56);
     const p = at(s);
-    waters.push({ x: p.x, z: p.z, a: 55, b: 11, rot: Math.atan2(p.dx, p.dz) });
+    waters.push({ x: p.x, z: p.z, a: 55, b: 11, rot: Math.atan2(p.dx, p.dz), bank: 0.55 });
   } else if (spec.water === 'island') {
     island = { x: green.x, z: green.z, r: Math.max(green.a, green.b) + 26 };
   }
 
-  const ocean = spec.ocean ? { side: spec.ocean === 'left' ? 1 : -1, dist: 46 } : null;
+  // spec.sea: how far the shore lies from the line (yards): a number, or [[f, d], ...] along
+  // the hole (f = fraction of its length) so the coast can swing in round a cliff-top green.
+  // spec.cliff: how steeply the land drops to the sea (0.25 a sloping beach, ~1 sheer cliffs).
+  const seaProf = Array.isArray(spec.sea) ? spec.sea : null;
+  const ocean = spec.ocean ? {
+    side: spec.ocean === 'left' ? 1 : -1,
+    dist: seaProf ? Math.min(...seaProf.map((q) => q[1])) : (spec.sea ?? 46),
+    cliff: spec.cliff ?? 0.25,
+    at: (s) => (seaProf ? interp(seaProf, s / L) : spec.sea ?? 46),
+  } : null;
 
   // ---- Bounds ----
   let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
@@ -508,10 +665,16 @@ export function buildHole(course, index, pinCode = '', weather = null) {
       + 0.15 * Math.sin(z / 23 + f[7] * 6) * Math.cos(x / 31));
   }
   const seaLevel = -3.2;
-  const farH = ocean ? seaLevel - 2.5 : desert ? 9 : 6.5;
-  const greenH = base(green.x, green.z) * 0.35 + 0.7;
-  const teeH = base(0, 0) * 0.35 + 0.5;
-  for (const w of waters) w.level = base(w.x, w.z) * 0.35 - 0.9;
+  // spec.elev: the lie of the land along the hole, [[f, h], ...] (f = fraction of its length,
+  // h = yards up or down): uphill and downhill holes, a valley or a ridge in between.
+  // spec.teeUp: the tee box built up on a platform; green.raise / green.bowl: see preGreen.
+  const prof = (s) => (spec.elev ? interp(spec.elev, s / L) : 0);
+  let profMean = 0;
+  for (let k = 0; k <= 10; k++) profMean += prof((L * k) / 10) / 11;
+  const teeUp = spec.teeUp || 0, gRaise = gs.raise || 0, gBowl = gs.bowl || 0;
+  const farH = ocean ? seaLevel - 2.5 : (desert ? 9 : 6.5) + profMean;
+  const greenH = base(green.x, green.z) * 0.35 + 0.7 + prof(L) + gRaise;
+  const teeH = base(0, 0) * 0.35 + 0.5 + prof(0) + teeUp;
   if (burn) {
     // The burn's water sits a little below the lowest ground along its line (see preGreen).
     let lo = Infinity;
@@ -526,27 +689,58 @@ export function buildHole(course, index, pinCode = '', weather = null) {
   // past its edge): the fine green mesh covers all of this.
   const gm = 1 + 10 / Math.min(green.a, green.b);
   const apron = { x: green.x, z: green.z, rot: green.rot, a: green.a * gm, b: green.b * gm };
+  // Each pond sits a little below the lowest ground round its edge; ponds that touch share one
+  // level. An inlet of the sea is at sea level.
+  for (const w of waters) {
+    if (w.sea) { w.level = seaLevel; continue; }
+    let lo = Infinity;
+    for (let k = 0; k < 32; k++) {
+      const t = (k / 32) * Math.PI * 2, c = Math.cos(w.rot), sn = Math.sin(w.rot);
+      const lx = Math.cos(t) * w.a * 1.06, lz = Math.sin(t) * w.b * 1.06;
+      const x = w.x + lx * c + lz * sn, z = w.z - lx * sn + lz * c;
+      const pre = preGreen(x, z), gw = greenBlend(x, z);
+      lo = Math.min(lo, gw > 0 ? lerp(pre, greenAt(x, z), gw) : pre);
+    }
+    w.level = lo - 0.45;
+  }
+  for (let it = 0; it < 3; it++) for (const w of waters) for (const v of waters) {
+    if (w === v || w.sea || v.sea) continue;
+    if (Math.hypot(w.x - v.x, w.z - v.z) < Math.max(w.a, w.b) + Math.max(v.a, v.b)) w.level = v.level = Math.min(w.level, v.level);
+  }
 
   /** Ground height before the green is blended in. */
   function preGreen(x, z) {
-    const pi = pathInfo(x, z);
-    const hw = halfFw(pi.s);
-    let h = base(x, z) * lerp(0.35, 1, smoothstep(hw, hw + 35, pi.d));
+    const pi = lat(x, z);
+    const hw = halfFw(pi.s), d = pi.e;
+    let h = base(x, z) * lerp(0.35, 1, smoothstep(hw, hw + 35, d));
     // Framing mounds along the corridor edges.
-    h += (desert ? 7 : 4.5) * smoothstep(corridor - 30, corridor + 15, pi.d);
+    h += (desert ? 7 : 4.5) * smoothstep(corridor - 30, corridor + 15, d);
     if (links) {
       // Links ground: humps and hollows everywhere (gentler on the fairway), wild dunes behind.
       const du = 0.62 * Math.sin(x / 15.5 + f[1] * 9) * Math.sin(z / 19 + f[3] * 9)
         + 0.38 * Math.sin((x * 0.8 - z * 0.6) / 11 + f[5] * 9) * Math.cos((x * 0.5 + z) / 23 + f[6] * 9);
-      h += du * lerp(1.1, 2.6, smoothstep(hw - 2, hw + 26, pi.d));
-      h += 2.4 * smoothstep(corridor - 40, corridor + 10, pi.d) * (0.6 + 0.4 * Math.sin(x / 9 + z / 13 + f[2] * 6));
+      h += du * lerp(1.1, 2.6, smoothstep(hw - 2, hw + 26, d));
+      h += 2.4 * smoothstep(corridor - 40, corridor + 10, d) * (0.6 + 0.4 * Math.sin(x / 9 + z / 13 + f[2] * 6));
+    }
+    h += prof(pi.s);
+    // Washes and canyons: the waste ground sinks into a dry bed with sloping sides.
+    for (const w of wastes) {
+      if (!w.depth) continue;
+      const q = ellipseQ(w, x, z);
+      if (q < 1.25) h -= w.depth * (1 - smoothstep(0.45, 1.2, q));
+    }
+    if (gRaise || gBowl) {
+      // A plateau green stands up on its own pad; a punchbowl sits in a ring of mounds.
+      const o = ellipseOut(green, x, z);
+      if (gRaise) h += gRaise * (1 - smoothstep(1, 6 + 2.5 * gRaise, o));
+      if (gBowl) h += gBowl * smoothstep(3, 9, o) * (1 - smoothstep(14, 28, o));
     }
     if (ocean && pi.lat * ocean.side > 0) {
-      const lat = pi.lat * ocean.side;
-      h = lerp(h, seaLevel - 2.2, smoothstep(ocean.dist - 10, ocean.dist + 8, lat));
-      // The beach always runs down to the sea right where the water hazard starts: no dry
-      // land standing in the sea, no water-coloured bank above it.
-      h = Math.min(h, seaLevel + (ocean.dist + 2 - lat) * 0.25);
+      const lat = pi.lat * ocean.side, od = ocean.at(pi.s);
+      h = lerp(h, seaLevel - 2.2, smoothstep(od - 10, od + 8, lat));
+      // The beach (or cliff) always runs down to the sea right where the water hazard starts:
+      // no dry land standing in the sea, no water-coloured bank above it.
+      h = Math.min(h, Math.max(seaLevel - 2.4, seaLevel + (od + 2 - lat) * ocean.cliff));
     }
     if (burn && burn.level != null) {
       // The burn runs along the floor of a shallow valley, flat for a yard or so either side.
@@ -554,19 +748,23 @@ export function buildHole(course, index, pinCode = '', weather = null) {
       if (bi.d < 26) h = lerp(burn.level + 0.3, h, smoothstep(bi.w + 1.5, bi.w + 24, bi.d));
     }
     // Tee box.
-    const tw = 1 - smoothstep(0, 6, Math.max(Math.abs(x) - 5, Math.abs(z) - 6, 0));
+    const tw = 1 - smoothstep(0, 6 + teeUp * 2.5, Math.max(Math.abs(x) - 5, Math.abs(z) - 6, 0));
     return lerp(h, teeH, tw);
   }
   /** Water beds, the island's moat and the map's edge, applied after the green. */
   function postGreen(x, z, h) {
     for (const w of waters) {
+      // The shore meets the water's level right at the hazard's edge (no painted water up on
+      // dry land), the bed shelves down inside it and the bank climbs away outside: gently
+      // round a pond, as a cliff round an inlet of the sea.
+      const R = Math.max(w.a, w.b) + 30;
+      if (Math.abs(x - w.x) > R || Math.abs(z - w.z) > R) continue;
       const q = ellipseQ(w, x, z);
-      if (q < 1.2) {
-        h = lerp(h, w.level - 1.4, 1 - smoothstep(0.75, 1.15, q));
-        // Where the ground climbs (the far ends of a long creek), still bank it down so the shore
-        // meets the water's level right at the hazard's edge: no painted water up on dry land.
-        h = Math.min(h, w.level + (q - 0.97) * 2.2);
-      }
+      // (A sea inlet's cliffs stand back behind a narrow shelf, and its bed drops away at once,
+      // so the coarse ground mesh can't lift its edge above the sea.)
+      if (q < 1) h = Math.min(h, w.level - 0.12 - (w.sea ? Math.min(1.6, 0.4 + ellipseIn(w, x, z) * 1.5) : Math.min(1.3, ellipseIn(w, x, z) * 0.45)));
+      else if (w.sea) h = Math.min(h, w.level + 0.06 + Math.max(0, Math.hypot(x - w.x, z - w.z) * (1 - 1 / q) - 2.2) * w.bank);
+      else h = Math.min(h, w.level - 0.12 + Math.hypot(x - w.x, z - w.z) * (1 - 1 / q) * w.bank);
     }
     if (island) {
       const qd = Math.hypot(x - island.x, z - island.z) / island.r;
@@ -698,16 +896,27 @@ export function buildHole(course, index, pinCode = '', weather = null) {
     }
     for (const bk of bunkers) if (ellipseQ(bk, x, z) < 1) return S.SAND;
     if (Math.abs(x) < 5 && z > -6 && z < 6) return S.TEE;
-    const pi = pathInfo(x, z);
+    if (wastes.length && wasteQ(x, z) < 1) return S.WASTE;
+    // The little beach at the foot of a sea inlet's cliffs.
+    for (const w of waters) {
+      if (!w.sea) continue;
+      const q = ellipseQ(w, x, z);
+      if (q < 1.5 && Math.hypot(x - w.x, z - w.z) * (1 - 1 / q) < 2.6) return S.WASTE;
+    }
+    const pi = lat(x, z);
     if (ocean && pi.lat * ocean.side > 0) {
-      const lat = pi.lat * ocean.side;
-      if (lat > ocean.dist + 2) return S.WATER;
-      if (lat > ocean.dist - 9) return S.WASTE;
+      const lat = pi.lat * ocean.side, od = ocean.at(pi.s);
+      if (lat > od + 2) return S.WATER;
+      if (lat > od - 9) return S.WASTE;
     }
     const hw = halfFw(pi.s);
-    if (pi.s >= fwStart && pi.s <= fwEnd && pi.d < hw) return S.FAIRWAY;
-    if (pi.d < hw + roughW || ellipseOut(green, x, z) < 11) return S.ROUGH;
-    if (pi.d > corridor) return S.OB;
+    if (pi.d < hw && onFw(pi.s)) return S.FAIRWAY;
+    if (pads.length && inPad(x, z)) return S.FAIRWAY;
+    const nearG = ellipseOut(green, x, z) < 11;
+    // Between fairway runs (and from the tee out to the first) on a target-golf hole: waste.
+    if (gapWaste && !nearG && pi.d < hw + roughW && pi.e >= pi.d && pi.s > 10 && pi.s < fwEnd && !onFw(pi.s)) return S.WASTE;
+    if (pi.e < hw + roughW || nearG) return S.ROUGH;
+    if (pi.e > corridor) return S.OB;
     return desert ? S.WASTE : S.DEEP;
   }
 
@@ -716,30 +925,70 @@ export function buildHole(course, index, pinCode = '', weather = null) {
   const walls = [];      // dry-stone walls (links): polylines of {x, z}
   const tufts = [];      // fescue tufts (links): {x, y, z, s, rot, c}
   if (links) linksProps();
-  const nTry = desert ? 900 : links ? 0 : 1500;
-  for (let k = 0; k < nTry && trees.length < (desert ? 170 : 240); k++) {
+  const DIMS = {
+    // trunk = height where the foliage starts; r = foliage radius; top = height (scale 1).
+    oak: { trunk: 2.7, r: 3.6, top: 7.8 }, pine: { trunk: 1.0, r: 2.9, top: 8.7 },
+    cactus: { trunk: 4.5, r: 1.3, top: 4.6 }, rock: { trunk: 0, r: 2.2, top: 1.4 },
+    palm: { trunk: 6.1, r: 3.6, top: 8.3 }, bush: { trunk: 0, r: 2.1, top: 2.3 },
+  };
+  const propKind = () => (theme.props === 'trees' ? (rand() < 0.35 ? 'pine' : 'oak') : theme.props === 'cactus' ? (rand() < 0.3 ? 'rock' : 'cactus') : (rand() < 0.2 ? 'bush' : 'palm'));
+  const propOk = (x, z, kind, r, foot) => {
+    for (let a = 0; a < 9; a++) {
+      const fx = x + Math.cos(a * Math.PI / 4) * (a < 8 ? foot : 0), fz = z + Math.sin(a * Math.PI / 4) * (a < 8 ? foot : 0);
+      const fs = surface(fx, fz);
+      if (fs === S.WATER || fs === S.SAND || fs === S.GREEN || fs === S.FRINGE || fs === S.TEE) return false;
+      for (const w of waters) if (ellipseQ(w, fx, fz) < 1.12) return false;
+    }
+    const small = kind === 'cactus' || kind === 'rock' || kind === 'bush';
+    for (const o of trees) {
+      const k = small || o.kind === 'cactus' || o.kind === 'rock' || o.kind === 'bush' ? 0.62 : 0.3;
+      if (Math.abs(o.x - x) < 30 && Math.abs(o.z - z) < 30 && Math.hypot(o.x - x, o.z - z) < (o.r + r) * k) return false;
+    }
+    return true;
+  };
+  // Specimen trees standing in the line of play (spec.haz 'tree').
+  for (const t of specimens) {
+    const kind = t.kind || (theme.props === 'trees' ? 'oak' : theme.props === 'cactus' ? 'cactus' : 'palm');
+    const dims = DIMS[kind], scale = 1.75 * t.sc;
+    trees.push({ x: t.x, z: t.z, y: height(t.x, t.z), kind, scale, rot: rand() * Math.PI * 2, r: dims.r * scale, trunk: dims.trunk * scale, top: dims.top * scale });
+  }
+  // Rocks and cacti strewn through the waste washes and canyons.
+  for (const w of wastes) {
+    for (let k = 0, n = 0; k < w.rocks * 12 && n < w.rocks; k++) {
+      const t = rand() * Math.PI * 2, rr = Math.sqrt(rand()) * 0.85, c = Math.cos(w.rot), sn = Math.sin(w.rot);
+      const lx = Math.cos(t) * rr * w.a, lz = Math.sin(t) * rr * w.b;
+      const x = w.x + lx * c + lz * sn, z = w.z - lx * sn + lz * c;
+      const kind = theme.props === 'cactus' ? (rand() < 0.55 ? 'rock' : 'cactus') : rand() < 0.6 ? 'rock' : 'bush';
+      const dims = DIMS[kind], scale = range(rand, 0.8, 1.3) * (kind === 'rock' || kind === 'bush' ? 1.3 : 1.75);
+      if (Math.hypot(x, z) < 18 || ellipseOut(green, x, z) < 10) continue;
+      if (!propOk(x, z, kind, dims.r * scale, kind === 'rock' || kind === 'bush' ? dims.r * scale * 0.85 + 1 : 1.6)) continue;
+      trees.push({ x, z, y: height(x, z), kind, scale, rot: rand() * Math.PI * 2, r: dims.r * scale, trunk: dims.trunk * scale, top: dims.top * scale });
+      n++;
+    }
+  }
+  // spec.trees: how thickly the trees crowd in (0.5 open, 1 usual, 1.5 a tree-lined chute).
+  const dens = spec.trees ?? 1;
+  const nTry = (desert ? 900 : links ? 0 : 1500) * dens;
+  const nMax = trees.length + Math.round((desert ? 170 : 240) * Math.min(1.1, dens));
+  for (let k = 0; k < nTry && trees.length < nMax; k++) {
     const x = range(rand, bounds.minX + 10, bounds.maxX - 10);
     const z = range(rand, bounds.minZ + 30, bounds.maxZ - 10);
-    const pi = pathInfo(x, z);
+    const pi = lat(x, z);
     const hw = halfFw(pi.s);
-    const lone = pi.d > hw + 5 && pi.d < hw + roughW && rand() < 0.04;
-    if (!lone && (pi.d < hw + roughW + 5 || pi.d > corridor + 42)) continue;
+    const lone = pi.e > hw + 5 && pi.e < hw + roughW && rand() < 0.04;
+    if (!lone && (pi.e < hw + roughW + 5 || pi.e > corridor + 42)) continue;
     if (Math.hypot(x, z) < 18) continue;
     if (ellipseOut(green, x, z) < 14) continue;
     const sf = surface(x, z);
     if (sf === S.WATER || sf === S.SAND || sf === S.GREEN || sf === S.FRINGE) continue;
-    if (ocean && pi.lat * ocean.side > ocean.dist - 12) continue;
+    if (ocean && pi.lat * ocean.side > ocean.at(pi.s) - 12) continue;
     if (island && Math.hypot(x - island.x, z - island.z) < island.r + 4) continue;
+    if (wastes.length && wasteQ(x, z) < 1.1) continue;
     // Real trees tower over a golfer: most stand 11-20 yards tall.
     const baseScale = range(rand, 0.8, 1.35);
-    const kind = theme.props === 'trees' ? (rand() < 0.35 ? 'pine' : 'oak') : theme.props === 'cactus' ? (rand() < 0.3 ? 'rock' : 'cactus') : (rand() < 0.2 ? 'bush' : 'palm');
+    const kind = propKind();
     const scale = baseScale * (kind === 'bush' || kind === 'rock' ? 1.3 : 1.75);
-    const dims = {
-      // trunk = height where the foliage starts; r = foliage radius; top = height (scale 1).
-      oak: { trunk: 2.7, r: 3.6, top: 7.8 }, pine: { trunk: 1.0, r: 2.9, top: 8.7 },
-      cactus: { trunk: 4.5, r: 1.3, top: 4.6 }, rock: { trunk: 0, r: 2.2, top: 1.4 },
-      palm: { trunk: 6.1, r: 3.6, top: 8.3 }, bush: { trunk: 0, r: 2.1, top: 2.3 },
-    }[kind];
+    const dims = DIMS[kind];
     const rot = rand() * Math.PI * 2;
     // Keep the whole footprint (a rock's or bush's body, a trunk's spread of roots) off the
     // water, sand and green: a prop must never stand half in a lake or poke out of a bunker.
@@ -771,7 +1020,7 @@ export function buildHole(course, index, pinCode = '', weather = null) {
    */
   function linksProps() {
     const bad = (sf) => sf === S.WATER || sf === S.SAND || sf === S.GREEN || sf === S.FRINGE || sf === S.TEE;
-    const seaSide = (x, z, m) => { if (!ocean) return false; const pi = pathInfo(x, z); return pi.lat * ocean.side > ocean.dist - m; };
+    const seaSide = (x, z, m) => { if (!ocean) return false; const pi = pathInfo(x, z); return pi.lat * ocean.side > ocean.at(pi.s) - m; };
     const clearAt = (x, z, foot) => {
       for (let a = 0; a < 8; a++) {
         const fx = x + Math.cos(a * Math.PI / 4) * foot, fz = z + Math.sin(a * Math.PI / 4) * foot;
@@ -815,7 +1064,8 @@ export function buildHole(course, index, pinCode = '', weather = null) {
           const a = w[i - 1], b = w[i], seg = Math.hypot(b.x - a.x, b.z - a.z);
           while (next <= run + seg) {
             const t = (next - run) / seg, x = a.x + (b.x - a.x) * t, z = a.z + (b.z - a.z) * t;
-            trees.push({ x, z, y: height(x, z), kind: 'rock', hidden: true, scale: 1, rot: 0, r: 0.45, trunk: 0, top: 0.95 });
+            // (where two stretches of wall meet at a bend, don't stack colliders on each other)
+            if (!trees.some((o) => o.hidden && Math.abs(o.x - x) < 0.6 && Math.abs(o.z - z) < 0.6 && Math.hypot(o.x - x, o.z - z) < 0.56)) trees.push({ x, z, y: height(x, z), kind: 'rock', hidden: true, scale: 1, rot: 0, r: 0.45, trunk: 0, top: 0.95 });
             next += 0.8;
           }
           run += seg;
@@ -909,7 +1159,8 @@ export function buildHole(course, index, pinCode = '', weather = null) {
 
   return {
     course, index, number: index + 1, par, spec, theme,
-    path, length: L, at, leftOf, halfFw, fwStart, fwEnd, roughW, corridor,
+    path, length: L, at, leftOf, halfFw, fwStart, fwEnd, runs, onFw, gapWaste, roughW, corridor,
+    pads, wastes, lat,
     green, fringe, pin, bunkers, waters, island, ocean, seaLevel, farH,
     tee: { x: 0, z: 0, y: teeH },
     bounds, grid: { nx, nz, step: GRID, heights },

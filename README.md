@@ -16,7 +16,7 @@ A 3D arcade golf game for phones that runs entirely in the browser and **works w
 - **A full 14-club bag**, from driver to lob wedge and putter, shown as a grid of club cards with carry distances. The game suggests the best club, and you can switch.
 - **Realistic ball flight:** drag, lift, side spin, wind, bounce, backspin and roll, all tuned so each club carries its rated distance.
 - **Putting** on contoured greens you can see rise and fall (with a draped grid, a subtle slope heat map and dots), a putt preview that shows part of the break, a visible cup, lip-outs, and a flagstick that lifts out as the ball drops.
-- **4 courses, 36 holes:** Maple Hills (parkland), Mesa Canyon (desert target golf), Coral Cove (seaside, with an island green) and Highland Links (windswept links: firm rolling fairways, deep pot bunkers, burns, gorse and stone walls). Holes are generated from short specs with a seeded RNG.
+- **4 courses, 36 individually designed holes:** Maple Hills (tree-lined parkland: doglegs, ponds, a creek, oaks in the fairway), Mesa Canyon (desert target golf over canyons and washes, elevated tees, an oasis), Coral Cove (clifftop seaside: carries over sea inlets, lagoons, a peninsula and an island green) and Highland Links (windswept links: firm rolling fairways, deep pot bunkers, burns, gorse, stone walls and a punchbowl green). Each hole has its own routing, hazards, green shape and lie of the land, written as a short spec in `js/data.js`; the small details come from a seeded RNG.
 - **Tournaments** against a field of 7 simulated CPU golfers, across three unlockable tours, with live leaderboards.
 - **Match play** against 8 rivals of increasing skill.
 - **Coins and a Pro Shop:** upgrade club groups, buy balls with perks and ball trails, and dress your golfer in the Locker.
@@ -28,7 +28,7 @@ A 3D arcade golf game for phones that runs entirely in the browser and **works w
 - Plain **JavaScript ES modules**, with no framework and no build step. Three.js is vendored into `lib/` as a single file, so nothing loads from a CDN.
 - **Three.js** for rendering. Terrain textures, prop models, sky and even the app icons are generated in code, so there are no image or model assets.
 - **Custom golf physics** (`js/physics.js`) is pure, deterministic and unit-tested in Node. Each shot is simulated ahead of time at 120 Hz, then played back for animation, so the game knows where the ball ends up (the chase camera, the flagstick lift and lip-outs use this).
-- **Procedural holes** (`js/hole.js`) produce a smoothed centerline, fairway, green, bunkers, water, trees, a heightfield (bilinear-sampled so physics matches the mesh) and a surface lookup.
+- **Procedural holes** (`js/hole.js`) turn each designed spec (doglegs, fairway runs and pads, ponds, sea inlets, washes and canyons, cross and greenside bunkers, specimen trees, elevation, plateau and punchbowl greens) into a smoothed centerline, fairway, green, hazards, trees, a heightfield (bilinear-sampled so physics matches the mesh) and a surface lookup.
 - A **service worker** precaches every file for offline play.
 - **Web Audio** synthesizes every sound effect, so there are no audio files.
 

@@ -4,6 +4,7 @@
 //   cl.go('highland', 3, 'tee');      // hole index 3 (#4) from the tee
 //   cl.go('maple', 0, 'putt', 6);     // 6 yards from the pin, behind the ball (the putting camera)
 //   cl.go('maple', 0, 'green');       // Green view;  'map' = the overhead aim view;  'mid' = fairway
+//   cl.go('mesa', 4, 'top');          // straight down on the whole hole, tee at the bottom (a course map)
 //   cl.go('coral', 1, 'fly', 0.5);    // flyover, halfway
 //   cl.free(x, y, z, lx, ly, lz);     // any camera (pauses the game loop until the next go())
 //   cl.info();                        // renderer.info triangles / draw calls for the current view
@@ -35,6 +36,19 @@ export const cl = window.__cl = {
     const r = this.round(course, weather, code);
     if (r.holeIdx !== hole || !r.hole || r.phase === 'holeEnd') r.loadHole(hole);
     const h = r.hole;
+    if (kind === 'top') {
+      settle(r, 1);
+      r.holeScene.fadeTrees({ x: 1e4, y: 0, z: 1e4 }, { x: 1e4, y: 0, z: 1e4 });
+      let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;
+      for (const p of h.path) { x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x); z0 = Math.min(z0, p.z); z1 = Math.max(z1, p.z); }
+      const cv = renderer.domElement, ext = Math.max((x1 - x0) * cv.height / cv.width, z1 - z0) + 90;
+      const cx = (x0 + x1) / 2, cz = (z0 + z1) / 2, H = ext / 2 / Math.tan(camera.fov * Math.PI / 360);
+      app.paused = true;
+      camera.up.set(0, 0, 1); camera.position.set(cx, H, cz); camera.lookAt(cx, 0, cz);
+      renderer.render(r.ctx.scene, camera);
+      camera.up.set(0, 1, 0);
+      return this.info();
+    }
     if (kind === 'fly') {
       r.startFlyover();
       const t = (arg ?? 0.5) * r.fly.dur;

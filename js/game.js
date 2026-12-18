@@ -179,7 +179,7 @@ export class Round {
     this.fly = { t: 0, dur: 4.2 };
     this.showSwingUI(false);
     const h = this.hole;
-    this.banner(`Hole ${h.number}`, `Par ${h.par} · ${Math.round(h.length)} yards${h.wind.mph ? ` · Wind ${h.wind.mph} mph` : ''}`, 3.6);
+    this.banner(`Hole ${h.number}${h.spec?.name ? ` · ${h.spec.name}` : ''}`, `Par ${h.par} · ${Math.round(h.length)} yards${h.wind.mph ? ` · Wind ${h.wind.mph} mph` : ''}`, 3.6);
     this.golfer.root.visible = false;
     this.ballMesh.visible = false;
     this.ballShadow.visible = false;
@@ -905,9 +905,10 @@ export class Round {
     }
     this._lastB = { x: b.x, y: b.y, z: b.z };
     const g = this.hole.height(b.x, b.z);
-    this.ballShadow.position.set(b.x, g + 0.04, b.z);
+    // Just above the ground and always below the ball's lowest point, so it never rings the ball.
+    this.ballShadow.position.set(b.x, g + Math.min(0.012, r * 0.25), b.z);
     const hgt = b.y - g;
-    this.ballShadow.scale.setScalar(r * (1.1 + hgt * 0.02));
+    this.ballShadow.scale.setScalar(r * (1.25 + hgt * 0.02));
     this.ballShadow.material.opacity = clamp(0.4 - hgt * 0.006, 0.12, 0.4);
     this.ballShadow.visible = !inHole && this.ballMesh.visible;
   }

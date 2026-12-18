@@ -209,7 +209,8 @@ function drawHoleTexture(hole) {
     const dir = (a, b) => { const dx = b.x - a.x, dz = b.z - a.z, l = Math.hypot(dx, dz) || 1; return { x: dx / l, z: dz / l }; };
     const t0 = dir(P[0], P[1]), t1 = dir(P[n - 2], P[n - 1]);
     const pts = [{ x: P[0].x - t0.x * 900, z: P[0].z - t0.z * 900 }, ...P, { x: P[n - 1].x + t1.x * 900, z: P[n - 1].z + t1.z * 900 }];
-    const band = (lat, color) => {
+    const band = (latOff, color) => {
+      const od = hole.ocean.at, lat = od(0) + latOff, latEnd = od(hole.length) + latOff;
       const c = layer(), cx = c.getContext('2d');
       // The ocean's side of the line...
       cx.beginPath();
@@ -220,17 +221,20 @@ function drawHoleTexture(hole) {
         cx.lineTo(X(pts[i].x + d.z * side * 4000), Z(pts[i].z - d.x * side * 4000));
       }
       cx.closePath(); cx.fillStyle = color; cx.fill();
-      // ...minus everything within `lat` of it.
+      // ...minus everything within `lat` of it (the shore's distance can change along the
+      // hole: round discs along the line; off the ends the line runs straight on, see pathInfo).
       cx.globalCompositeOperation = 'destination-out';
-      // (off the ends the line runs straight on: see pathInfo)
-      cx.lineWidth = 2 * lat * sc; cx.lineJoin = 'round'; cx.lineCap = 'butt';
-      cx.beginPath();
-      pts.forEach((p, i) => (i ? cx.lineTo(X(p.x), Z(p.z)) : cx.moveTo(X(p.x), Z(p.z))));
-      cx.stroke();
+      cx.lineJoin = 'round'; cx.lineCap = 'butt';
+      for (const [a, b, w] of [[pts[0], P[0], lat], [P[n - 1], pts[pts.length - 1], latEnd]]) {
+        cx.lineWidth = 2 * w * sc;
+        cx.beginPath(); cx.moveTo(X(a.x), Z(a.z)); cx.lineTo(X(b.x), Z(b.z)); cx.stroke();
+      }
+      cx.fillStyle = '#000';
+      for (const p of P) { cx.beginPath(); cx.arc(X(p.x), Z(p.z), (od(p.s) + latOff) * sc, 0, 6.283); cx.fill(); }
       g.drawImage(c, 0, 0);
     };
-    band(hole.ocean.dist - 9, t.waste);
-    band(hole.ocean.dist + 2, hex(t.water));
+    band(-9, t.waste);
+    band(2, hex(t.water));
   }
 
   // Rough corridor (on links its edge feathers out into the fescue).
@@ -240,6 +244,16 @@ function drawHoleTexture(hole) {
     for (const p of hole.path) {
       rg.beginPath(); rg.arc(X(p.x), Z(p.z), (hole.halfFw(p.s) + hole.roughW) * sc, 0, 6.283); rg.fill();
     }
+    // Target golf: waste ground between the fairway runs.
+    if (hole.gapWaste) {
+      rg.fillStyle = t.waste;
+      for (const p of hole.path) {
+        if (p.s <= 10 || p.s >= hole.fwEnd || hole.onFw(p.s)) continue;
+        rg.beginPath(); rg.arc(X(p.x), Z(p.z), (hole.halfFw(p.s) + hole.roughW) * sc, 0, 6.283); rg.fill();
+      }
+      rg.fillStyle = t.rough;
+    }
+    for (const pd of hole.pads) ellipse(rg, pd, hole.roughW, t.rough);
     ellipse(rg, hole.green, 11, t.rough);
     if (links) { g.save(); g.filter = `blur(${(1.2 * sc).toFixed(1)}px)`; g.drawImage(rl, 0, 0); g.restore(); }
   }
@@ -249,11 +263,36 @@ function drawHoleTexture(hole) {
   const fl = layer(); const fg = fl.getContext('2d');
   fg.fillStyle = t.fairway;
   for (const p of hole.path) {
-    if (p.s < hole.fwStart || p.s > hole.fwEnd) continue;
+    if (!hole.onFw(p.s)) continue;
     fg.beginPath(); fg.arc(X(p.x), Z(p.z), hole.halfFw(p.s) * sc, 0, 6.283); fg.fill();
   }
+  for (const pd of hole.pads) ellipse(fg, pd, 0, t.fairway);
   stripes(fg, t.fairway2, 9);
   g.drawImage(fl, 0, 0);
+
+  // Waste ground: washes, canyons and sandy scrub, with a soft edge, pebbles and darker streaks
+  // where the dry bed runs down its middle.
+  if (hole.wastes.length) {
+    const wl = layer(); const wg = wl.getContext('2d');
+    wg.filter = `blur(${(0.5 * sc).toFixed(1)}px)`;
+    for (const w of hole.wastes) {
+      ellipse(wg, w, 0.6, 'rgba(120,96,52,0.25)');
+      ellipse(wg, w, 0, t.waste);
+      // A deep canyon's walls show bare red rock; a wash has a darker, stony bed.
+      if (w.depth > 4) ellipse(wg, { ...w, a: w.a * 0.97, b: w.b * 0.97 }, 0, 'rgba(178,104,62,0.55)');
+      if (w.depth) ellipse(wg, { ...w, a: w.a * 0.5, b: w.b * 0.5 }, 0, w.depth > 4 ? 'rgba(214,170,110,0.75)' : 'rgba(150,110,60,0.22)');
+    }
+    wg.filter = 'none';
+    wg.globalCompositeOperation = 'source-atop';
+    for (let i = 0; i < 5000; i++) {
+      const w = hole.wastes[i % hole.wastes.length];
+      const r = Math.sqrt(rand()), a = rand() * 6.283, c = Math.cos(w.rot), s = Math.sin(w.rot);
+      const lx = Math.cos(a) * r * w.a, lz = Math.sin(a) * r * w.b;
+      wg.fillStyle = rand() < 0.5 ? 'rgba(90,70,40,0.22)' : 'rgba(255,250,230,0.25)';
+      wg.beginPath(); wg.arc(X(w.x + lx * c + lz * s), Z(w.z - lx * s + lz * c), (0.15 + rand() * 0.35) * sc, 0, 6.283); wg.fill();
+    }
+    g.drawImage(wl, 0, 0);
+  }
 
   // Tee box.
   const tl = layer(); const tg = tl.getContext('2d');
@@ -263,7 +302,10 @@ function drawHoleTexture(hole) {
 
   // Water (under the water planes) with a darker bank: after the fairway, which must not show
   // through the water as a lighter patch.
-  for (const w of hole.waters) { ellipse(g, w, 1.2, 'rgba(40,70,30,0.55)'); ellipse(g, w, 0, t.water); }
+  // (all the banks first, so where ponds run into one another no bank shows across the water)
+  // An inlet of the sea gets a sandy beach at the foot of its cliffs, like the open shore.
+  for (const w of hole.waters) ellipse(g, w, w.sea ? 2.6 : 1.2, w.sea ? t.waste : 'rgba(40,70,30,0.55)');
+  for (const w of hole.waters) ellipse(g, w, 0, t.water);
   if (hole.burn) {
     // The burn: a darker, damp bank, then the water (its own mesh lies on top).
     for (const [grow, col] of [[1.6, 'rgba(70,82,38,0.45)'], [0.15, t.water]]) {
@@ -1217,21 +1259,34 @@ export function buildHoleScene(hole) {
   // Water.
   const waterMat = keep(new THREE.MeshLambertMaterial({ color: t.water, transparent: true, opacity: 0.88 }));
   for (const w of hole.waters) {
+    if (w.sea) continue;     // an inlet of the sea: the sea's own plane shows through
     const geo = keep(new THREE.CircleGeometry(1, 40));
     // The plane is oversized so it always meets the banks, but it is cut exactly at the hazard's
     // edge: where the ground outside dips below the water level no stray water shows.
+    // Ponds that run into one another (one lake drawn as a few ellipses) share a level: each
+    // also skips the parts already covered by the ones before it, so no seams show where the
+    // see-through planes overlap.
+    const prior = hole.waters.slice(0, hole.waters.indexOf(w)).filter((v) => !v.sea && v.level === w.level).slice(-3);
+    const pE = [0, 1, 2].map((i) => (prior[i] ? new THREE.Vector4(prior[i].x, prior[i].z, 1 / prior[i].a, 1 / prior[i].b) : new THREE.Vector4(1e6, 1e6, 1, 1)));
+    const pR = [0, 1, 2].map((i) => (prior[i] ? new THREE.Vector2(Math.cos(prior[i].rot), Math.sin(prior[i].rot)) : new THREE.Vector2(1, 0)));
     const mat = keep(waterMat.clone());
     mat.onBeforeCompile = (sh) => {
       sh.uniforms.wE = { value: new THREE.Vector4(w.x, w.z, 1 / w.a, 1 / w.b) };
       sh.uniforms.wR = { value: new THREE.Vector2(Math.cos(w.rot), Math.sin(w.rot)) };
+      sh.uniforms.pE = { value: pE };
+      sh.uniforms.pR = { value: pR };
       sh.vertexShader = sh.vertexShader
         .replace('#include <common>', '#include <common>\nvarying vec2 vWaterP;')
         .replace('#include <project_vertex>', '#include <project_vertex>\nvWaterP = (modelMatrix * vec4(transformed, 1.0)).xz;');
       sh.fragmentShader = sh.fragmentShader
-        .replace('#include <common>', '#include <common>\nvarying vec2 vWaterP; uniform vec4 wE; uniform vec2 wR;')
+        .replace('#include <common>', '#include <common>\nvarying vec2 vWaterP; uniform vec4 wE; uniform vec2 wR; uniform vec4 pE[3]; uniform vec2 pR[3];')
         .replace('#include <map_fragment>', `{
           vec2 d = vWaterP - wE.xy;
           if (length(vec2(d.x * wR.x - d.y * wR.y, d.x * wR.y + d.y * wR.x) * wE.zw) > 1.01) discard;
+          for (int i = 0; i < 3; i++) {
+            vec2 e = vWaterP - pE[i].xy;
+            if (length(vec2(e.x * pR[i].x - e.y * pR[i].y, e.x * pR[i].y + e.y * pR[i].x) * pE[i].zw) < 1.0) discard;
+          }
         }
         #include <map_fragment>`);
     };
@@ -1614,7 +1669,18 @@ export function buildBall() {
     bumpMap: getDimpleTexture(), bumpScale: 1.6,
   });
   const ball = new THREE.Mesh(new THREE.SphereGeometry(1, 40, 28), mat);
-  const shadow = new THREE.Mesh(new THREE.CircleGeometry(1, 20), new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.35, depthWrite: false }));
+  // A soft round contact shadow (fades out to the edge, no hard rim), pulled toward the camera in
+  // depth so it can sit right on the ground without flickering, instead of floating as a ring.
+  const sc = document.createElement('canvas'); sc.width = sc.height = 64;
+  const sg = sc.getContext('2d'), grad = sg.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, 'rgba(0,0,0,1)'); grad.addColorStop(0.45, 'rgba(0,0,0,0.75)'); grad.addColorStop(1, 'rgba(0,0,0,0)');
+  sg.fillStyle = grad; sg.fillRect(0, 0, 64, 64);
+  const stex = new THREE.CanvasTexture(sc); stex.colorSpace = THREE.SRGBColorSpace;
+  const shadow = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial({
+    color: 0x000000, alphaMap: stex, transparent: true, opacity: 0.35, depthWrite: false,
+    polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -8,
+  }));
+  shadow.renderOrder = 3;
   shadow.rotation.x = -Math.PI / 2;
   return { ball, shadow, mat };
 }
