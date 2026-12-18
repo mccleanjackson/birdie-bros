@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Golfer lab</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #9cc8ec; font: 13px system-ui, sans-serif; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #ui { position: fixed; left: 8px; right: 8px; bottom: 8px; background: rgba(255,255,255,.9); border-radius: 10px; padding: 8px; }
+  #ui label { display: block; margin: 2px 0; }
+  #ui input[type=range] { width: 100%; }
+</style>
+<script type="importmap">{ "imports": { "three": "../lib/three.module.min.js" } }</script>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <label>Swing <span id="av"></span><input id="a" type="range" min="-3" max="2.6" step="0.01" value="0"></label>
+  <label><input id="play" type="checkbox"> play the full swing</label>
+  <select id="club"></select>
+  <select id="view"><option>face</option><option>down</option><option>target</option><option>close</option></select>
+</div>
+<script type="module">
+// Dev tool: pose the golfer at any point of the swing and view it from the face-on,
+// down-the-line or target side. Exposes window.lab for scripted checks.
+import * as THREE from 'three';
+const mod = await import('../js/golfer.js');
+const { createGolfer } = mod;
+import { loadSave } from '../js/save.js';
+
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(2, devicePixelRatio));
+renderer.shadowMap.enabled = true;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9cc8ec);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x6a8a50, 1.3));
+const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+sun.position.set(3, 6, 4); sun.castShadow = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03; sun.shadow.radius = 3;   // as in world.js
+Object.assign(sun.shadow.camera, { left: -3, right: 3, top: 3, bottom: -3, near: 0.5, far: 20 });
+scene.add(sun);
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(20, 20), new THREE.MeshStandardMaterial({ color: 0x6fbf4f }));
+ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true;
+scene.add(ground);
+const ball = new THREE.Mesh(new THREE.SphereGeometry(0.033, 20, 14), new THREE.MeshStandardMaterial({ color: 0xffffff }));
+scene.add(ball);
+
+const g = createGolfer();
+scene.add(g.root);
+g.enableShadows?.();
+const eq = loadSave().eq;
+g.setOutfit({ ...eq, costume: 'none' });
+g.setIdle(false);
+g.setClub('7I');
+g.placeAt(new THREE.Vector3(0, 0, 0), 0, () => 0);
+ball.position.set(0, 0.033, 0);
+
+const camera = new THREE.PerspectiveCamera(32, 1, 0.05, 100);
+const views = {
+  face: [[0, 1.0, 4.2], [0, 0.8, 0]],
+  down: [[-4.2, 1.1, 0], [0, 0.8, 0]],
+  target: [[4.2, 1.1, 0], [0, 0.8, 0]],
+  close: [[0.0, 1.1, 1.6], [0, 0.7, -0.15]],
+};
+const clubSel = document.getElementById('club');
+for (const c of ['DR', '3W', '5I', '7I', '9I', 'SW', 'PT']) clubSel.add(new Option(c, c, c === '7I', c === '7I'));
+const aIn = document.getElementById('a'), av = document.getElementById('av');
+let view = 'face', a = 0, playing = false, t0 = 0;
+
+function setView(v) {
+  view = v;
+  // Views are relative to the golfer: the target is down +x in the golfer's frame.
+  const yaw = g.root.rotation.y;
+  const [p, l] = views[v];
+  const rot = (q) => new THREE.Vector3(q[0], q[1], q[2]).applyAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+  camera.position.copy(rot(p)).add(g.root.position);
+  camera.lookAt(rot(l).add(g.root.position));
+}
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+// Timeline of a full swing (seconds -> angle, phase) used by "play".
+function swingAt(t) {
+  const top = -2.7;
+  if (t < 1.0) return [top * Math.sin((t / 1.0) * Math.PI / 2), 'back'];
+  if (t < 1.1) return [top, 'back'];
+  if (t < 1.35) { const u = (t - 1.1) / 0.25; return [top * (1 - u * u), 'down']; }
+  return [2.45 * (1 - Math.exp(-(t - 1.35) * 4.5)), 'follow'];
+}
+
+function frame(ts) {
+  if (playing) {
+    const t = ((ts - t0) / 1000) % 2.6;
+    const [aa, ph] = swingAt(t);
+    g.setSwing(aa, ph);
+    av.textContent = aa.toFixed(2) + ' ' + ph;
+  }
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+
+aIn.oninput = () => { a = +aIn.value; g.setSwing(a, a < 0 ? 'back' : 'through'); av.textContent = a.toFixed(2); };
+document.getElementById('view').onchange = (e) => setView(e.target.value);
+document.getElementById('play').onchange = (e) => { playing = e.target.checked; t0 = performance.now(); };
+clubSel.onchange = () => { g.setClub(clubSel.value); g.setSwing(a); };
+setView('face');
+requestAnimationFrame(frame);
+
+window.lab = {
+  g, THREE, camera, scene, renderer, setView, swingAt,
+  pose(aa, ph, v) { a = aa; playing = false; g.setSwing(aa, ph || (aa < 0 ? 'back' : 'through')); if (v) setView(v); renderer.render(scene, camera); },
+  club(c) { g.setClub(c); g.setSwing(a); },
+  cam(p, l) { camera.position.set(...p); camera.lookAt(...l); },
+  /**
+   * Contact sheet: render several shots into one image shown over the page (click to hide).
+   * shot: { a, ph, club, idle, pre: [a, ph], p: camPos, l: camLook, fov, t: label, eq }.
+   */
+  sheet(shots, cols = 4, w = 300, h = 400) {
+    const cv = document.createElement('canvas');
+    cv.width = cols * w; cv.height = Math.ceil(shots.length / cols) * h;
+    const c2 = cv.getContext('2d');
+    renderer.setPixelRatio(1); renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    shots.forEach((s, i) => {
+      if (s.eq) g.setOutfit(s.eq);
+      if (s.club) g.setClub(s.club);
+      g.setIdle(!!s.idle);
+      if (s.pre) g.setSwing(...s.pre);
+      g.setSwing(s.a ?? 0, s.ph || ((s.a ?? 0) < 0 ? 'back' : 'through'));
+      camera.fov = s.fov || 22; camera.updateProjectionMatrix();
+      camera.position.set(...s.p); camera.lookAt(...s.l);
+      renderer.render(scene, camera);
+      const x = (i % cols) * w, y = Math.floor(i / cols) * h;
+      c2.drawImage(renderer.domElement, x, y);
+      c2.fillStyle = '#000'; c2.font = '14px system-ui'; c2.fillText(s.t || '', x + 6, y + 16);
+    });
+    renderer.setPixelRatio(Math.min(2, devicePixelRatio)); resize();
+    camera.fov = 32; camera.updateProjectionMatrix();
+    let img = document.getElementById('sheet');
+    if (!img) {
+      img = document.createElement('img'); img.id = 'sheet';
+      img.style.cssText = 'position:fixed;left:0;top:0;max-width:100%;max-height:100%;z-index:10;background:#fff';
+      img.onclick = () => { img.style.display = 'none'; };
+      document.body.appendChild(img);
+    }
+    img.src = cv.toDataURL(); img.style.display = 'block';
+    return cv.width + 'x' + cv.height;
+  },
+  /**
+   * Step a full swing at `hz` (back ~1 s, down 0.25 s, follow 1.2 s) and report the largest
+   * frame-to-frame jump of any bone (m) relative to what the motion around it predicts.
+   */
+  smoothness(hz = 120) {
+    const bones = g.rig.bones, frames = [];
+    const T = 1 + 0.25 + 1.2, n = Math.round(T * hz);
+    for (let i = 0; i <= n; i++) {
+      const t = i / hz;
+      let aa, ph;
+      if (t < 1) { aa = -2.7 * Math.sin((t / 1) * Math.PI / 2); ph = 'back'; }
+      else if (t < 1.25) { const u = (t - 1) / 0.25; aa = -2.7 * (1 - u * u); ph = 'down'; }
+      else { aa = 2.45 * (1 - Math.exp(-(t - 1.25) * 4.5)); ph = 'follow'; }
+      g.setSwing(aa, ph);
+      g.root.updateMatrixWorld(true);
+      frames.push(bones.map((b) => new THREE.Vector3().setFromMatrixPosition(b.matrixWorld)));
+    }
+    let worst = { j: 0 };
+    for (let i = 1; i + 1 < frames.length; i++) {
+      for (let k = 0; k < bones.length; k++) {
+        // Second difference: large values are pops, not motion.
+        const acc = frames[i + 1][k].clone().add(frames[i - 1][k]).sub(frames[i][k].clone().multiplyScalar(2)).length();
+        if (acc > worst.j) worst = { j: acc, frame: i, t: (i / hz).toFixed(3), bone: bones[k].name };
+      }
+    }
+    g.setSwing(0);
+    return worst;
+  },
+};
+</script>
+</body>
+</html>

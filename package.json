@@ -1,0 +1,13 @@
+{
+  "name": "birdie-bros",
+  "version": "1.0.0",
+  "description": "A 3D arcade golf game for phones that works completely offline.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "python3 -m http.server 8765",
+    "test": "node --test tests/*.test.mjs",
+    "icons": "node tools/make-icons.mjs"
+  },
+  "license": "MIT"
+}
