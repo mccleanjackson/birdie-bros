@@ -1,5 +1,6 @@
 // Dev tool: proves the game runs with no network at all.
-//   node tools/offline-check.mjs
+//   node tools/offline-check.mjs                 (serves this folder locally)
+//   node tools/offline-check.mjs https://…/      (checks a deployed copy; the network is cut instead)
 // It serves the folder on a temporary port, opens it in headless Chrome (throwaway profile),
 // waits for the service worker to precache everything, STOPS the server, reloads, starts a
 // round and plays a shot. Fails loudly if anything is missing from the offline cache.
@@ -15,7 +16,8 @@ const CHROME = process.env.CHROME || '/Applications/Google Chrome.app/Contents/M
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 if (!existsSync(CHROME)) { console.error('Chrome not found; set CHROME=/path/to/chrome'); process.exit(2); }
 
-const server = spawn('python3', ['-m', 'http.server', String(PORT), '--bind', '127.0.0.1'], { cwd: root, stdio: 'ignore' });
+const REMOTE = process.argv[2] || null;
+const server = REMOTE ? { kill() {} } : spawn('python3', ['-m', 'http.server', String(PORT), '--bind', '127.0.0.1'], { cwd: root, stdio: 'ignore' });
 const profile = mkdtempSync(join(tmpdir(), 'bb-offline-'));
 const chrome = spawn(CHROME, [
   '--headless=new', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run',
@@ -49,7 +51,7 @@ await send('Runtime.enable'); await send('Log.enable'); await send('Page.enable'
 
 let ok = false;
 try {
-  const url = `http://127.0.0.1:${PORT}/?sw`;
+  const url = REMOTE || `http://127.0.0.1:${PORT}/?sw`;
   await sleep(500);
   await send('Page.navigate', { url });
   await sleep(2500);
@@ -63,6 +65,8 @@ try {
   console.log('installed:', JSON.stringify(cached));
 
   server.kill();                     // no more network from here on
+  await send('Network.enable');
+  await send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
   await sleep(500);
   errors.length = 0;
   await send('Page.reload', { ignoreCache: true });
