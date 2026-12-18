@@ -15,6 +15,7 @@ const SIM_HZ = 120;
 const METER_MIN = -0.15, METER_MAX = 1.1;
 const WIND_GAIN = 1.7;          // a touch stronger than real, so the wind is always worth playing
 const PLAYER_BALL_COLORS = [null, 0xffe14d, 0xff7fc4, 0x7fd4ff];
+const MAP_HINT = 'Drag to look around · pinch to zoom · tap to measure';
 const PT = CLUBS.findIndex((c) => c.id === 'PT');
 const DR = 0;
 
@@ -112,6 +113,10 @@ export class Round {
     this.aimArrow = buildAimArrow();
     this.root.add(this.aimArrow);
     this.gvPan = new THREE.Vector2();
+    // Map view: where the map is centred (yards from its home spot), how far out, and which way is up.
+    this.mapPan = new THREE.Vector2();
+    this.mapZoom = 1;
+    this.mapYaw = 0;
     this._shadowFocus = new THREE.Vector3();
 
     this.camPos = new THREE.Vector3();
@@ -1150,6 +1155,7 @@ export class Round {
   updateViewButtons() {
     $('btnGreen')?.classList.toggle('on', !!this.greenView);
     $('btnView')?.classList.toggle('on', !!this.aerial);
+    this.updateMapButton();
     const putt = this.clubIdx === PT;
     if (!putt) this.lowView = false;
     $('btnLow').style.display = putt ? '' : 'none';
@@ -1174,29 +1180,134 @@ export class Round {
     this.greenView = false;
     this.lowView = false;
     if (!this.aerial) this.clearMeasure();
-    $('aimHint').textContent = this.aerial ? 'Tap to measure · drag to aim' : 'Drag to aim';
+    else this.resetMap();
     sfx.click();
     this.closeShapePicker();
     this.updateViewButtons();
     this.refreshAim();
     this.addressCamera();
-    $('aimHint').textContent = this.aerial ? 'Tap to measure · drag to aim' : 'Drag to aim';
+    $('aimHint').textContent = this.aerial ? MAP_HINT : 'Drag to aim';
+  }
+
+  /** Map view starts over the shot you're lining up, with the aim line pointing up the screen. */
+  resetMap() {
+    this.mapPan.set(0, 0);
+    this.mapZoom = 1;
+    this.mapYaw = this.aimYaw;
+    this.updateMapButton();
+  }
+
+  /** Back-to-ball button: only shows once the map has been dragged or zoomed. */
+  updateMapButton() {
+    const moved = this.aerial && (this.mapPan.length() > 3 || Math.abs(this.mapZoom - 1) > 0.08);
+    $('btnCentre')?.classList.toggle('hidden', !moved);
+  }
+
+  /** Map view: centre and height of the overhead camera. */
+  mapFrame() {
+    const p = this.cur.pos, h = this.hole;
+    const d = { x: Math.sin(this.mapYaw), z: Math.cos(this.mapYaw) };
+    const reach = this.clubIdx === PT ? this.distToPin(p) + 4 : Math.min(this.maxCarry(this.clubIdx), this.distToPin(p) + 10);
+    const mx = p.x + d.x * reach * 0.45 + this.mapPan.x, mz = p.z + d.z * reach * 0.45 + this.mapPan.y;
+    const H = Math.max(12, Math.max(30, reach * 1.1) * this.mapZoom);
+    const back = H * 0.32;
+    const gy = h.height(mx, mz);
+    return { d, mx, mz, gy, H, back };
+  }
+
+  /** Map view: the ground point under a screen position, seen from where the map camera is headed. */
+  mapGround(x, y, cam, gy) {
+    const el = this.ctx.renderer.domElement, r = el.getBoundingClientRect();
+    const ndc = new THREE.Vector2(((x - r.left) / r.width) * 2 - 1, -((y - r.top) / r.height) * 2 + 1);
+    this.raycaster.setFromCamera(ndc, cam);
+    const o = this.raycaster.ray.origin, v = this.raycaster.ray.direction;
+    if (v.y > -0.02) return null;
+    const t = (gy - o.y) / v.y;
+    return { x: o.x + v.x * t, z: o.z + v.z * t };
+  }
+
+  /** A copy of the map camera at its resting spot, so drags track the ground exactly. */
+  mapCamera() {
+    const f = this.mapFrame();
+    const c = this.ctx.camera.clone();
+    c.position.set(f.mx - f.d.x * f.back, f.gy + f.H, f.mz - f.d.z * f.back);
+    c.lookAt(f.mx, f.gy, f.mz);
+    c.updateMatrixWorld();
+    return { cam: c, gy: f.gy };
+  }
+
+  /** Keep the map over the course: no further than a long way past the pin. */
+  clampMap() {
+    const p = this.cur.pos, f = this.mapFrame();
+    const lim = this.distToPin(p) + 140;
+    const cx = f.mx - p.x, cz = f.mz - p.z, L = Math.hypot(cx, cz);
+    if (L > lim) { this.mapPan.x -= cx * (1 - lim / L); this.mapPan.y -= cz * (1 - lim / L); }
+    this.mapZoom = clamp(this.mapZoom, 0.3, 1.9);
+  }
+
+  /** Map view: aim the shot at the spot you measured. */
+  aimAtMeasure() {
+    const m = this.measure?.pt, p = this.cur?.pos;
+    if (!m || !p || this.phase !== 'aim') return;
+    this.aimYaw = Math.atan2(m.x - p.x, m.z - p.z);
+    sfx.click();
+    this.refreshAim();
+    $('aimHint').textContent = 'Aimed · pull back to swing';
   }
 
   bindInput() {
     const el = this.ctx.renderer.domElement;
     let down = null;
+    const touches = new Map();          // pointerId -> {x, y} for every finger on the screen
+    let pinch = null;
+    const startPan = (e) => {
+      const mc = this.aerial ? this.mapCamera() : null;
+      return { id: e.pointerId, x: e.clientX, y: e.clientY, yaw: this.aimYaw, moved: false, px: this.gvPan.x, py: this.gvPan.y,
+        map: mc, w0: mc && this.mapGround(e.clientX, e.clientY, mc.cam, mc.gy), mpx: this.mapPan.x, mpy: this.mapPan.y };
+    };
     this._onDown = (e) => {
       if (this.phase === 'flyover') { this.skipFlyover(); return; }
       if (this.phase === 'swing') { if (this.swingMode === 'tap') this.onSwingPress(); return; }
       this.closeShapePicker();
-      down = { x: e.clientX, y: e.clientY, yaw: this.aimYaw, moved: false, px: this.gvPan.x, py: this.gvPan.y };
+      touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touches.size === 2 && this.aerial && this.phase === 'aim') {
+        // Two fingers on the map: pinch to zoom in and out.
+        const [a, b] = [...touches.values()];
+        pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, zoom: this.mapZoom };
+        down = null;
+        return;
+      }
+      if (touches.size > 1) return;
+      down = startPan(e);
     };
     this._onMove = (e) => {
-      if (!down || this.phase !== 'aim') return;
+      if (touches.has(e.pointerId)) touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pinch && touches.size >= 2) {
+        if (!this.aerial || this.phase !== 'aim') { pinch = null; return; }
+        const [a, b] = [...touches.values()];
+        this.mapZoom = pinch.zoom * pinch.d / Math.max(20, Math.hypot(a.x - b.x, a.y - b.y));
+        this.clampMap();
+        this._mapDrag = true;
+        this.addressCamera();
+        this.updateMapButton();
+        return;
+      }
+      if (!down || e.pointerId !== down.id || this.phase !== 'aim') return;
       const dx = e.clientX - down.x, dy = e.clientY - down.y;
       if (Math.abs(dx) > 6 || Math.abs(dy) > 6) down.moved = true;
       if (!down.moved) return;
+      if (this.aerial) {
+        // Drag the map: the ground under your finger stays under your finger.
+        if (!down.w0) return;
+        const w = this.mapGround(e.clientX, e.clientY, down.map.cam, down.map.gy);
+        if (!w) return;
+        this.mapPan.set(down.mpx - (w.x - down.w0.x), down.mpy - (w.z - down.w0.z));
+        this.clampMap();
+        this._mapDrag = true;
+        this.addressCamera();
+        this.updateMapButton();
+        return;
+      }
       if (this.greenView) {
         // Pan the green view: drag the ground under your finger.
         const g = this.hole.green, size = Math.max(g.a, g.b);
@@ -1210,11 +1321,37 @@ export class Round {
       this.refreshAim();
     };
     this._onUp = (e) => {
-      if (!down) return;
+      touches.delete(e.pointerId);
+      if (pinch) {
+        if (touches.size < 2) pinch = null;
+        // One finger left after a pinch: carry on dragging with it.
+        if (touches.size === 1 && this.aerial) {
+          const [id, t] = [...touches.entries()][0];
+          down = startPan({ pointerId: id, clientX: t.x, clientY: t.y });
+          down.moved = true;
+        }
+        this._mapDrag = false;
+        return;
+      }
+      if (!down || e.pointerId !== down.id) return;
       // On the map, a tap (not a drag) measures the distance to that spot.
-      if (!down.moved && this.aerial && this.phase === 'aim') this.measureAt(e.clientX, e.clientY);
+      if (!down.moved && this.aerial && this.phase === 'aim' && e.type === 'pointerup') this.measureAt(e.clientX, e.clientY);
       down = null;
+      this._mapDrag = false;
     };
+    this._onWheel = (e) => {
+      if (!this.aerial || this.phase !== 'aim') return;
+      e.preventDefault();
+      this.mapZoom *= Math.exp(e.deltaY * 0.0015);
+      this.clampMap();
+      this.addressCamera();
+      this.updateMapButton();
+    };
+    el.addEventListener('wheel', this._onWheel, { passive: false });
+    window.addEventListener('pointercancel', this._onUp);
+    $('measureTag').onclick = (e) => { if (e.target.closest('.aim-here')) this.aimAtMeasure(); };
+    const ctr = $('btnCentre');
+    if (ctr) ctr.onclick = () => { if (!this.aerial) return; sfx.click(); this.mapPan.set(0, 0); this.mapZoom = 1; this.mapYaw = this.aimYaw; this.updateMapButton(); this.addressCamera(); };
     el.addEventListener('pointerdown', this._onDown);
     window.addEventListener('pointermove', this._onMove);
     window.addEventListener('pointerup', this._onUp);
@@ -1416,11 +1553,10 @@ export class Round {
       return;
     }
     if (this.aerial) {
-      const reach = this.clubIdx === PT ? this.distToPin(p) + 4 : Math.min(this.maxCarry(this.clubIdx), this.distToPin(p) + 10);
-      const mx = p.x + d.x * reach * 0.45, mz = p.z + d.z * reach * 0.45;
-      const H = Math.max(30, reach * 1.1);
-      this.camGoalPos.set(mx - d.x * reach * 0.35, h.height(mx, mz) + H, mz - d.z * reach * 0.35);
-      this.camGoalLook.set(mx + d.x * reach * 0.05, h.height(mx, mz), mz + d.z * reach * 0.05);
+      // Overhead map; drag to move it around the course, pinch to zoom.
+      const f = this.mapFrame();
+      this.camGoalPos.set(f.mx - f.d.x * f.back, f.gy + f.H, f.mz - f.d.z * f.back);
+      this.camGoalLook.set(f.mx, f.gy, f.mz);
       return;
     }
     const putt = this.clubIdx === PT;
@@ -1664,6 +1800,7 @@ export class Round {
     $('measureTag').innerHTML = f
       ? `<b>${f.name}</b>${up}<br>${f.lines.join('<br>')}<br><small>${Math.round(to)}y to pin</small>`
       : `<b>${Math.round(from)}y</b>${up}<br><small>${Math.round(to)}y to pin</small>`;
+    if (from > 1) $('measureTag').innerHTML += '<button class="aim-here">Aim here</button>';
     sfx.click();
   }
 
@@ -1707,6 +1844,9 @@ export class Round {
     if (!m || !this.aerial || this.phase !== 'aim') { tag.style.display = 'none'; if (this.measure) this.measure.line.visible = this.measure.dot.visible = !!m && this.aerial; return; }
     const v = new THREE.Vector3(m.x, m.y + 1, m.z).project(this.ctx.camera);
     const r = this.ctx.renderer.domElement.getBoundingClientRect();
+    // Dragged off the map (or under the top bar): hide the tag; the yellow ring stays.
+    const sy = (-v.y * 0.5 + 0.5) * r.height;
+    if (v.z > 1 || Math.abs(v.x) > 0.95 || sy < 150 || sy > r.height - 90) { tag.style.display = 'none'; return; }
     tag.style.display = 'block';
     tag.style.left = `${(v.x * 0.5 + 0.5) * r.width}px`;
     tag.style.top = `${(-v.y * 0.5 + 0.5) * r.height - 8}px`;
@@ -1816,7 +1956,7 @@ export class Round {
     if (this.phase === 'flyover') this.flyoverCamera(dt);
     else if (this.phase === 'aim' || this.phase === 'swing') {
       if (this.phase === 'swing') this.updateMeter(dt);
-      this.lerpCam(dt, this.aerial ? 4 : 5, this.aerial ? 4 : 7);
+      this.lerpCam(dt, this.aerial ? (this._mapDrag ? 22 : 5) : 5, this.aerial ? (this._mapDrag ? 22 : 5) : 7);
       if (this.slope.mesh.visible) this.slope.update(this.time);
       this.aimArrow.userData.tick?.(this.time);
     } else if (this.phase === 'swinging') {
@@ -1897,6 +2037,10 @@ export class Round {
     window.removeEventListener('pointermove', this._padMove);
     window.removeEventListener('pointerup', this._padUp);
     window.removeEventListener('pointercancel', this._padUp);
+    window.removeEventListener('pointercancel', this._onUp);
+    el.removeEventListener('wheel', this._onWheel);
+    $('measureTag').onclick = null;
+    $('btnCentre')?.classList.add('hidden');
     this.fx?.dispose();
     this.slope?.dispose();
     if (this.holeScene) this.holeScene.dispose();

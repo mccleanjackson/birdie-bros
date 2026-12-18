@@ -438,6 +438,7 @@ label.lbl { display: block; font-size: 13px; font-weight: 800; color: #4b6b58; m
 .measure-tag { background: #ffd21f; text-align: center; line-height: 1.15; padding: 4px 9px; }
 .measure-tag::after { border-top-color: #ffd21f; }
 .measure-tag small { font-weight: 700; opacity: .8; font-size: 10px; }
+.measure-tag .aim-here { display: block; margin: 4px auto 1px; padding: 4px 10px; border-radius: 999px; background: var(--ink); color: #ffd21f; font-size: 11px; font-weight: 800; }
 
 /* Locker: drag-to-turn area, try-on highlight and Buy bar */
 .spin-area { height: 30vh; display: flex; align-items: flex-end; justify-content: center; touch-action: none; cursor: grab; }
