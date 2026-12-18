@@ -102,6 +102,15 @@ export const sfx = {
     knock(t + 0.14, 0.22);
     noise(t + 0.17, 0.12, 'bandpass', 1800, 1.5, 0.05, 0.01);
   },
+  /** Ball striking the metal flagstick: a bright clank with a short ring. */
+  pin(hard = 1) {
+    if (!ok()) return;
+    const t = ctx.currentTime, v = Math.min(1, 0.45 + hard * 0.55);
+    noise(t, 0.03, 'highpass', 3500, 0.8, 0.3 * v, 0.001);
+    tone(t, 2350, 0.22, 'sine', 0.16 * v, 2250);
+    tone(t, 3620, 0.16, 'sine', 0.09 * v, 3500);
+    tone(t, 900, 0.05, 'triangle', 0.12 * v, 600);
+  },
   lip() {
     if (!ok()) return;
     tone(ctx.currentTime, 700, 0.06, 'triangle', 0.2, 500);

@@ -444,7 +444,9 @@ export class Round {
     const events = [];
     const dt = 1 / SIM_HZ;
     const pin = this.hole.pin;
-    let result = 'rest', landIdx = -1, lipped = false, cupPass = false, apexIdx = 0, apexY = -Infinity;
+    let result = 'rest', landIdx = -1, lipped = false, cupPass = false, apexIdx = 0, apexY = -Infinity, pinHit = false;
+    const PIN_HIT_R = 0.042, PIN_H = 2.45;   // flagstick + ball radius; stick height above the green
+    let px = b.p.x, py = b.p.y, pz = b.p.z;
     b.lastTree = null;
     for (let i = 0; i < SIM_HZ * 45; i++) {
       const ev = stepBall(b, dt, env);
@@ -458,6 +460,21 @@ export class Round {
         if (ev === 'water' || ev === 'ob') { result = ev; events.push({ i, type: ev }); if (landIdx < 0) landIdx = i; break; }
         if (ev === 'rest') { result = 'rest'; break; }
       }
+      // A ball in the air can clip the flagstick: test the whole step, since it moves far per frame.
+      if (!pinHit && b.mode === 'air') {
+        const sx = b.p.x - px, sz = b.p.z - pz, L2 = sx * sx + sz * sz;
+        const t = L2 > 0 ? Math.max(0, Math.min(1, ((pin.x - px) * sx + (pin.z - pz) * sz) / L2)) : 0;
+        const cx = px + sx * t, cz = pz + sz * t, cy = py + (b.p.y - py) * t;
+        const g0 = this.hole.height(pin.x, pin.z);
+        if (Math.hypot(cx - pin.x, cz - pin.z) < PIN_HIT_R && cy > g0 - 0.02 && cy < g0 + PIN_H) {
+          pinHit = true;
+          b.p.x = cx; b.p.y = cy; b.p.z = cz;
+          this.pinBounce(b, pin, 0.25);
+          b.v.y = Math.min(b.v.y, 0) * 0.5;
+          events.push({ i, type: 'pin', hard: Math.min(1, Math.hypot(sx, sz) * SIM_HZ / 25) });
+        }
+      }
+      px = b.p.x; py = b.p.y; pz = b.p.z;
       const dPin = Math.hypot(b.p.x - pin.x, b.p.z - pin.z);
       if (dPin > CUP_R + 0.03) cupPass = false;
       else if (!cupPass && b.mode !== 'air' || ev === 'land' && dPin < CUP_R) {
@@ -473,6 +490,15 @@ export class Round {
         }
         if (b.mode === 'roll' && sp < vmax) {
           result = 'holed'; this.dropInCup(frames, events, i, b, pin, false); break;
+        }
+        if (b.mode === 'roll' && !pinHit && off < PIN_HIT_R / CUP_R + 0.05) {
+          // Too firm but right at the middle: it smacks the flagstick. Most of those die and drop;
+          // a real rocket bounces back off it.
+          pinHit = true;
+          events.push({ i, type: 'pin', hard: Math.min(1, sp / 5) });
+          if (sp < vmax * 2.8) { result = 'holed'; this.dropInCup(frames, events, i, b, pin, false); break; }
+          this.pinBounce(b, pin, 0.22);
+          continue;
         }
         if (b.mode === 'roll' && off > 0.35 && sp < vmax * 2.1 && !lipped) {
           // Catches the edge and spins round the rim: a lip-out.
@@ -491,7 +517,19 @@ export class Round {
       }
     }
     const n = frames.length / 4;
-    return { frames, events, result, landIdx, apexIdx, end: { x: frames[(n - 1) * 4], y: frames[(n - 1) * 4 + 1], z: frames[(n - 1) * 4 + 2] }, n };
+    return { pinHit, frames, events, result, landIdx, apexIdx, end: { x: frames[(n - 1) * 4], y: frames[(n - 1) * 4 + 1], z: frames[(n - 1) * 4 + 2] }, n };
+  }
+
+  /** Bounce the ball off the flagstick: reverse the part of its pace aimed at the stick. */
+  pinBounce(b, pin, e) {
+    let nx = b.p.x - pin.x, nz = b.p.z - pin.z, d = Math.hypot(nx, nz);
+    const sp = Math.hypot(b.v.x, b.v.z) || 1;
+    if (d < 1e-4) { nx = -b.v.x / sp; nz = -b.v.z / sp; } else { nx /= d; nz /= d; }
+    const vn = b.v.x * nx + b.v.z * nz;
+    if (vn < 0) {
+      b.v.x -= (1 + e) * vn * nx; b.v.z -= (1 + e) * vn * nz;
+      b.v.x *= 0.75; b.v.z *= 0.75;
+    }
   }
 
   /** Frames for the ball falling into the cup: it slides to the side wall, drops and settles. */
@@ -813,7 +851,7 @@ export class Round {
     this.setBallVisual(b);
     if (b.air) this.trail.push(b, this.ctx.camera.position);
     // Flagstick out just before a holed ball gets there (the playback knows), back in after.
-    if (sim.result === 'holed') {
+    if (sim.result === 'holed' && !sim.pinHit) {
       sim.cupI ??= sim.events.find((e) => e.type === 'cup')?.i ?? sim.n;
       const eta = (sim.cupI - fi) / SIM_HZ;
       this.holeScene.flag.setLift(eta < 0.9 && eta > -0.6 ? 1 : 0, pl.dir);
@@ -836,6 +874,7 @@ export class Round {
     } else if (ev.type === 'tree') sfx.tree();
     else if (ev.type === 'water') sfx.splash();
     else if (ev.type === 'drop') sfx.cup();
+    else if (ev.type === 'pin') { sfx.pin(ev.hard); this.toast('Off the pin!', 1); }
     else if (ev.type === 'lip') { sfx.lip(); if (!ev.hop) this.toast('Lip out!', 1); }
   }
 
@@ -1614,8 +1653,39 @@ export class Round {
     this.measure.line.visible = this.measure.dot.visible = true;
     const from = Math.hypot(m.x - p.x, m.z - p.z), to = Math.hypot(pin.x - m.x, pin.z - m.z);
     const dh = m.y - p.y;
-    $('measureTag').innerHTML = `<b>${Math.round(from)}y</b>${Math.abs(dh) >= 2 ? ` <small>${dh > 0 ? '▲' : '▼'}${Math.round(Math.abs(dh))}</small>` : ''}<br><small>${Math.round(to)}y to pin</small>`;
+    const up = Math.abs(dh) >= 2 ? ` <small>${dh > 0 ? '▲' : '▼'}${Math.round(Math.abs(dh))}</small>` : '';
+    const f = this.measureFeature(p, m, from);
+    $('measureTag').innerHTML = f
+      ? `<b>${f.name}</b>${up}<br>${f.lines.join('<br>')}<br><small>${Math.round(to)}y to pin</small>`
+      : `<b>${Math.round(from)}y</b>${up}<br><small>${Math.round(to)}y to pin</small>`;
     sfx.click();
+  }
+
+  /** What's under a map tap: a hazard or green gives the yards to reach it and to carry it
+   *  along the line from the ball; a tree gives the yards to it. Null for plain grass. */
+  measureFeature(p, m, from) {
+    const h = this.hole;
+    const tree = h.treesNear(m.x, m.z).find((t) => Math.hypot(m.x - t.x, m.z - t.z) < (t.r || 3) + 0.5);
+    const surf = h.surface(m.x, m.z);
+    const kinds = { [S.SAND]: 'Bunker', [S.WATER]: 'Water', [S.WASTE]: 'Waste area', [S.GREEN]: 'Green', [S.FRINGE]: 'Green', [S.OB]: 'Out of bounds' };
+    if (!kinds[surf] || from < 1) {
+      if (!tree) return null;
+      const d = Math.hypot(tree.x - p.x, tree.z - p.z);
+      const kind = tree.hidden ? 'Stone wall' : tree.kind === 'cactus' ? 'Cactus' : tree.kind === 'rock' ? 'Rock' : tree.kind === 'bush' ? 'Bush' : 'Tree';
+      return { name: kind, lines: [`<b>${Math.round(d)}y</b> <small>away</small>`] };
+    }
+    const ux = (m.x - p.x) / from, uz = (m.z - p.z) / from;
+    const same = (d) => {
+      const s2 = h.surface(p.x + ux * d, p.z + uz * d);
+      return surf === S.GREEN || surf === S.FRINGE ? s2 === S.GREEN || s2 === S.FRINGE : s2 === surf;
+    };
+    let a = from, b = from;
+    while (a > 0.5 && same(a - 0.5)) a -= 0.5;
+    while (b < from + 120 && same(b + 0.5)) b += 0.5;
+    const name = kinds[surf] === 'Water' && h.burn && h.burnNear?.(m.x, m.z, 8).d < 6 ? 'Creek' : kinds[surf];
+    if (name === 'Green') return { name, lines: [`<small>front</small> <b>${Math.round(a)}y</b> · <small>back</small> <b>${Math.round(b)}y</b>`] };
+    if (name === 'Out of bounds') return { name, lines: [`<small>starts at</small> <b>${Math.round(a)}y</b>`] };
+    return { name, lines: [`<small>reach</small> <b>${Math.round(a)}y</b> · <small>carry</small> <b>${Math.round(b + 1)}y</b>`] };
   }
 
   clearMeasure() {

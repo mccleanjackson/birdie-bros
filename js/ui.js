@@ -460,7 +460,7 @@ export function createUI(app) {
     const el = render(`
       ${from === 'menu' ? top('How to play') : '<div class="topbar"><button class="back" data-back>‹</button><h2>How to play</h2><span></span></div>'}
       <div class="card"><ol class="howto" style="padding-left:20px;margin:0">
-        <li><b>Aim:</b> drag left or right anywhere on the course. Tap the map button for an overhead view, then tap where you want to aim.</li>
+        <li><b>Aim:</b> drag left or right anywhere on the course. Tap the map button for an overhead view. Tap any spot for its distance; tap a bunker, water or the green to see how far to reach it and to carry it.</li>
         <li><b>Club:</b> the game picks a club for you. Use ‹ › to change it. The white ring shows where a full swing lands (before wind).</li>
         <li><b>Swing:</b> tap SWING to start, tap again to set <b>power</b> (the ⛳ mark is the pin distance), then tap a third time as the marker comes back across the <b>green line</b> for accuracy.</li>
         <li><b>Mishits:</b> tapping early slices the ball right; late hooks it left. Overswinging past 100% adds distance but is risky.</li>
