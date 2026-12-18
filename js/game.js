@@ -737,10 +737,15 @@ export class Round {
     const from = this.golfer.angle;
     const R = this.golfer.swingRadius;
     const omega = Math.max(0.3, this.lastShot.speed / (putt ? 1.25 : 1.3) / R);
-    const down = clamp((2 * Math.abs(from)) / omega, putt ? 0.16 : 0.12, putt ? 0.7 : 0.42);
+    // Full swings keep a tour tempo: the downswing takes about a third of a smooth backswing
+    // (~0.28 s for a full one), never quicker than the ball speed allows; the follow-through
+    // leaves impact at the same speed the downswing arrived with.
+    const tempo = putt ? 0 : lerp(0.16, 0.28, clamp(Math.abs(from) / 2.6, 0, 1));
+    const down = clamp(Math.max((2 * Math.abs(from)) / omega, tempo), putt ? 0.16 : 0.12, putt ? 0.7 : 0.42);
     const fin = putt ? Math.max(0.06, Math.abs(from) * 1.05) : this.shape === 'stinger' ? 1.45 : lerp(1.25, 2.75, clamp(power, 0, 1));
     const twirl = !putt && this.lastShot.near && power > 0.45 ? { start: 0.65, dur: 0.95 } : null;
-    this.swingAnim = { t: 0, from, down, fin, k: omega / fin, putt, launched: false, prevA: from, twirl };
+    const k = putt ? omega / fin : Math.max(0.3, (2 * Math.abs(from)) / down) / fin;
+    this.swingAnim = { t: 0, from, down, fin, k, putt, launched: false, prevA: from, twirl };
     sfx.swing(club.id === 'PT' ? 0.3 : power);
     this.showSwingUI(false, true);
   }

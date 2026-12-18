@@ -307,10 +307,12 @@ function renderMenu(dt) {
   const cyc = menuT % 6;
   const TOP = -2.6, FIN = 2.4;
   let a = 0, ph = 'back';
-  if (cyc < 1.1) a = TOP * Math.sin((cyc / 1.1) * Math.PI / 2);                  // smooth takeaway
-  else if (cyc < 1.2) a = TOP;                                                       // set at the top
-  else if (cyc < 1.45) { a = TOP * (1 - ((cyc - 1.2) / 0.25) ** 2); ph = 'down'; }  // accelerate down
-  else if (cyc < 3.4) { a = FIN * (1 - Math.exp(-(cyc - 1.45) * 4.5)); ph = 'follow'; } // through to a held finish
+  // Tour tempo, about 3:1: a smooth 0.85 s backswing, a 0.28 s downswing, and a
+  // follow-through that leaves impact at the downswing's speed.
+  if (cyc < 0.85) a = TOP * Math.sin((cyc / 0.85) * Math.PI / 2);                 // smooth takeaway
+  else if (cyc < 0.9) a = TOP;                                                       // set at the top
+  else if (cyc < 1.18) { a = TOP * (1 - ((cyc - 0.9) / 0.28) ** 2); ph = 'down'; }  // accelerate down
+  else if (cyc < 3.4) { a = FIN * (1 - Math.exp(-(cyc - 1.18) * ((-2 * TOP) / 0.28 / FIN))); ph = 'follow'; } // through to a held finish
   else if (cyc < 4.4) { a = FIN * (1 - smoothstep(3.4, 4.4, cyc)); ph = 'through'; }  // walk it back to address
   const locker = menuView === 'locker';
   menuGolfer.setIdle(locker);

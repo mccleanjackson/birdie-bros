@@ -88,12 +88,13 @@ function resize() {
 addEventListener('resize', resize); resize();
 
 // Timeline of a full swing (seconds -> angle, phase) used by "play".
+// Same tempo as the menu's practice swing (about 3:1).
 function swingAt(t) {
-  const top = -2.7;
-  if (t < 1.0) return [top * Math.sin((t / 1.0) * Math.PI / 2), 'back'];
-  if (t < 1.1) return [top, 'back'];
-  if (t < 1.35) { const u = (t - 1.1) / 0.25; return [top * (1 - u * u), 'down']; }
-  return [2.45 * (1 - Math.exp(-(t - 1.35) * 4.5)), 'follow'];
+  const top = -2.6, fin = 2.45, k = (-2 * top) / 0.28 / fin;
+  if (t < 0.85) return [top * Math.sin((t / 0.85) * Math.PI / 2), 'back'];
+  if (t < 0.9) return [top, 'back'];
+  if (t < 1.18) { const u = (t - 0.9) / 0.28; return [top * (1 - u * u), 'down']; }
+  return [fin * (1 - Math.exp(-(t - 1.18) * k)), 'follow'];
 }
 
 function frame(ts) {
@@ -110,18 +111,18 @@ function frame(ts) {
 aIn.oninput = () => { a = +aIn.value; g.setSwing(a, a < 0 ? 'back' : 'through'); av.textContent = a.toFixed(2); };
 document.getElementById('view').onchange = (e) => setView(e.target.value);
 document.getElementById('play').onchange = (e) => { playing = e.target.checked; t0 = performance.now(); };
-clubSel.onchange = () => { g.setClub(clubSel.value); g.setSwing(a); };
+clubSel.onchange = () => { g.setClub(clubSel.value); g.placeAt(new THREE.Vector3(0, 0, 0), 0, () => 0); g.setSwing(a); };
 setView('face');
 requestAnimationFrame(frame);
 
 window.lab = {
   g, THREE, camera, scene, renderer, setView, swingAt,
   pose(aa, ph, v) { a = aa; playing = false; g.setSwing(aa, ph || (aa < 0 ? 'back' : 'through')); if (v) setView(v); renderer.render(scene, camera); },
-  club(c) { g.setClub(c); g.setSwing(a); },
+  club(c) { g.setClub(c); g.placeAt(new THREE.Vector3(0, 0, 0), 0, () => 0); g.setSwing(a); },
   cam(p, l) { camera.position.set(...p); camera.lookAt(...l); },
   /**
    * Contact sheet: render several shots into one image shown over the page (click to hide).
-   * shot: { a, ph, club, idle, pre: [a, ph], p: camPos, l: camLook, fov, t: label, eq }.
+   * shot: { a, ph, club, idle, pre: [a, ph], p: camPos, l: camLook, hc: camera offset in the head frame (instead of p, l), fov, t: label, eq }.
    */
   sheet(shots, cols = 4, w = 300, h = 400) {
     const cv = document.createElement('canvas');
@@ -131,19 +132,28 @@ window.lab = {
     camera.aspect = w / h;
     shots.forEach((s, i) => {
       if (s.eq) g.setOutfit(s.eq);
-      if (s.club) g.setClub(s.club);
+      if (s.club) { g.setClub(s.club); g.placeAt(new THREE.Vector3(0, 0, 0), 0, () => 0); }   // keep the ball at the origin
       g.setIdle(!!s.idle);
       if (s.pre) g.setSwing(...s.pre);
       g.setSwing(s.a ?? 0, s.ph || ((s.a ?? 0) < 0 ? 'back' : 'through'));
       camera.fov = s.fov || 22; camera.updateProjectionMatrix();
-      camera.position.set(...s.p); camera.lookAt(...s.l);
+      camera.up.set(0, 1, 0);
+      if (s.hc) {
+        // Head-relative camera: hc is the camera offset in the head's own frame (face = +z),
+        // so fit checks look the same whatever the head is doing in the swing.
+        g.root.updateMatrixWorld(true);
+        const h = g.rig.slots.head, c = h.getWorldPosition(new THREE.Vector3()), q = h.getWorldQuaternion(new THREE.Quaternion());
+        camera.position.copy(new THREE.Vector3(...s.hc).applyQuaternion(q).add(c));
+        camera.up.set(0, 1, 0).applyQuaternion(q);
+        camera.lookAt(c);
+      } else { camera.position.set(...s.p); camera.lookAt(...s.l); }
       renderer.render(scene, camera);
       const x = (i % cols) * w, y = Math.floor(i / cols) * h;
       c2.drawImage(renderer.domElement, x, y);
       c2.fillStyle = '#000'; c2.font = '14px system-ui'; c2.fillText(s.t || '', x + 6, y + 16);
     });
     renderer.setPixelRatio(Math.min(2, devicePixelRatio)); resize();
-    camera.fov = 32; camera.updateProjectionMatrix();
+    camera.fov = 32; camera.up.set(0, 1, 0); camera.updateProjectionMatrix();
     let img = document.getElementById('sheet');
     if (!img) {
       img = document.createElement('img'); img.id = 'sheet';
@@ -152,21 +162,18 @@ window.lab = {
       document.body.appendChild(img);
     }
     img.src = cv.toDataURL(); img.style.display = 'block';
+    lab.lastSheet = cv;
     return cv.width + 'x' + cv.height;
   },
   /**
-   * Step a full swing at `hz` (back ~1 s, down 0.25 s, follow 1.2 s) and report the largest
+   * Step a full swing at `hz` (swingAt: back 0.85 s, down 0.28 s, follow) and report the largest
    * frame-to-frame jump of any bone (m) relative to what the motion around it predicts.
    */
   smoothness(hz = 120) {
     const bones = g.rig.bones, frames = [];
-    const T = 1 + 0.25 + 1.2, n = Math.round(T * hz);
+    const T = 2.4, n = Math.round(T * hz);
     for (let i = 0; i <= n; i++) {
-      const t = i / hz;
-      let aa, ph;
-      if (t < 1) { aa = -2.7 * Math.sin((t / 1) * Math.PI / 2); ph = 'back'; }
-      else if (t < 1.25) { const u = (t - 1) / 0.25; aa = -2.7 * (1 - u * u); ph = 'down'; }
-      else { aa = 2.45 * (1 - Math.exp(-(t - 1.25) * 4.5)); ph = 'follow'; }
+      const [aa, ph] = swingAt(i / hz);
       g.setSwing(aa, ph);
       g.root.updateMatrixWorld(true);
       frames.push(bones.map((b) => new THREE.Vector3().setFromMatrixPosition(b.matrixWorld)));

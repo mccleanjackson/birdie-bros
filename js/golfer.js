@@ -36,7 +36,7 @@
 import * as THREE from 'three';
 import { SHIRTS, PANTS, HATS, HAT_COLORS, SKINS, SHOES, GLASSES, HAIR_COLORS, COSTUMES } from './data.js';
 import { patternTexture, shirtTexture } from './patterns.js';
-import { faceTexture, shapeHead, headPoint, FACE, maskTexture, grumpFaceTexture } from './face.js';
+import { faceTexture, shapeHead, headPoint, facePoint, pushOffHead, noseGeometry, hatLat, FACE, maskTexture, grumpFaceTexture } from './face.js';
 import { ART, suitAtlas, tileTexture, capeTexture } from './costumes.js';
 import { clamp, lerp, smoothstep } from './util.js';
 
@@ -236,10 +236,11 @@ function buildClub(id) {
     sh.lineTo(-W * 0.2, -D);
     sh.quadraticCurveTo(-W / 2 - 0.004, -D * 0.7, -W / 2, 0);
     const geo = new THREE.ExtrudeGeometry(sh, { depth: 0.022, bevelEnabled: true, bevelThickness: 0.003, bevelSize: 0.003, bevelSegments: 3, curveSegments: 14 });
-    // Shape x -> head z (toe), shape y -> head x (behind face is negative), extrude -> up.
+    // Shape x -> head z (toe), shape y -> head x (the rounded back, y < 0, ends up behind the
+    // face at x < 0, away from the ball), extrude -> up. Two plain rotations: no mirroring,
+    // so the faces keep their outward winding.
     geo.rotateX(-Math.PI / 2);   // shape y -> -z, extrude z -> +y
-    geo.rotateY(-Math.PI / 2);   // -z -> +x ... then flip so the back is behind the face
-    geo.scale(-1, 1, 1);
+    geo.rotateY(-Math.PI / 2);   // -z -> -x: the back sits behind the face
     const body = new THREE.Mesh(geo, new THREE.MeshPhongMaterial({ color: 0x2a2e36, shininess: 70, specular: 0x888888 }));
     body.position.y = 0.003;
     head.add(body);
@@ -326,7 +327,22 @@ const HR = 0.15;                     // head radius
 const HEAD_OFF = V(0, 0.118, 0.026); // head centre from the head bone (top of the neck)
 const HS = 1.06;                     // hand size
 const LEAD_GRIP = 0.056, TRAIL_GRIP = 0.138;   // hand centres down the grip from the butt (m)
-const HINGE = 1.95;                   // full wrist set at the top (rad): club about parallel
+/** 0..1 -> 0..1, leaving fast and settling gently (pow 1 = smoothstep-like ease in-out). */
+const easeOut = (t, p) => (p === 1 ? t * t * (3 - 2 * t) : 1 - (1 - t) ** p);
+// The full-swing shape (radians / meters). See createGolfer's backPose / followPose / bodyAt.
+const SW = {
+  topAt: 2.6,   // club angle of a full backswing
+  top: { turn: -1.66, hip: -0.74, tilt: 0.02, side: 0.05, shift: -0.02, dy: -0.004, knee: 0.55, roll: -0.03 },
+  imp: { turn: 0.25, hip: 0.68, tilt: 0, side: 0.1, shift: 0.055, dy: 0.004, knee: -0.05, roll: 0.06, heel: 0.12 },
+  fin: { turn: 1.75, hip: 1.5, tilt: 0.1, side: 0.02, shift: 0.1, dy: 0.014, knee: -0.25, roll: 0.02, upFrom: 0.9, upTo: 2.3, turnTo: 2.4, hipTo: 2.0, turnPow: 2.5 },
+  hipLead: 0.72, shLag: 1.6, squat: 0.022, extW: 1, extR: [1.04, 1.03], extEnd: [1.2, 2.0], clav: 0.2,
+  // Hands ahead at impact: the swing centre moves this far toward the target at impact and
+  // the arms / wrists are solved so the clubface still meets the ball (shaft leaning forward).
+  press: { driver: 0.03, wood: 0.04, hybrid: 0.05, iron: 0.065, wedge: 0.07, putter: 0 },
+  lag: { driver: -0.04, wood: -0.06, hybrid: -0.08, iron: -0.12, wedge: -0.13, putter: 0 },
+  pelOrder: 'ZXY', puttRock: 1.0,
+  yawTop: -0.22, yawFin: 1.0, yawFinOn: [0.3, 2.4], watch: [0.9, 2.1], tiltTop: 0.3, tiltFin: 0, hinge: 2.05, hingeOn: [0.55, 2.35], armK: 0.02, rehinge: 1.8,
+};
 
 const REST = {
   pelvis: p3(0, 0.905, -0.01), spine1: p3(0, 0.99, -0.02), spine2: p3(0, 1.075, -0.026),
@@ -958,6 +974,7 @@ function shoeGeometry() {
   return g;
 }
 let SHOE_BASE = null;
+let NOSE_GEO = null;
 
 /** Colour a shoe: sole, heel counter, a lace panel, upper. */
 function paintShoe(geo, main, accent, soleC) {
@@ -1283,6 +1300,240 @@ function cgeo(key, make) {
 // ------------------------------------------------------------------ swing posture
 // Posture per club family (meters, radians): spine tilt, side bend, lead-hand distance in
 // front, stance half-width (ankles), weight shift, pelvis height and depth, toe line.
+// ------------------------------------------------------------------ hats
+// Every hat is built on the head's own surface (face.js headPoint / hatLat), in the head
+// frame, so it sits exactly on the skull whatever the head is doing: nothing floats, sinks
+// in or cuts through. Geometry is cached per hat type (head size is fixed).
+/**
+ * A surface over the head: rows from lat0(lon) (v = 0) to lat1(lon) (v = 1), pushed out by
+ * out(lon, v), optionally reshaped by warp(p, lon, v), then kept `clear` off the skull.
+ * Normals come from the surface's own derivatives, so closed shells have no seam.
+ */
+function headShell(R, { lon0 = -Math.PI, lon1 = Math.PI, nu = 48, nv = 12, lat0, lat1 = () => Math.PI / 2, out, warp = null, clear = 0.003 }) {
+  const F = (lon, v, o) => {
+    const a = lat0(lon), b = lat1(lon);
+    headPoint(R, lon, a + (b - a) * v, out(lon, v), o);
+    if (warp) warp(o, lon, v);
+    return pushOffHead(R, o, clear);
+  };
+  const pos = [], nor = [], idx = [];
+  const p = V(), a = V(), b = V(), c = V(), d = V(), n = V(), e = 1e-3;
+  for (let j = 0; j <= nv; j++) {
+    for (let i = 0; i <= nu; i++) {
+      const lon = lon0 + ((lon1 - lon0) * i) / nu, v = j / nv;
+      F(lon, v, p);
+      F(lon + e, v, a); F(lon - e, v, b); F(lon, Math.min(1, v + e), c); F(lon, Math.max(0, v - e), d);
+      n.crossVectors(a.sub(b), c.sub(d));
+      if (n.lengthSq() < 1e-16) n.copy(p);
+      n.normalize();
+      if (n.dot(p) < 0) n.negate();
+      pos.push(p.x, p.y, p.z);
+      nor.push(n.x, n.y, n.z);
+    }
+  }
+  for (let j = 0; j < nv; j++) {
+    for (let i = 0; i < nu; i++) {
+      const q = j * (nu + 1) + i;
+      idx.push(q, q + 1, q + nu + 1, q + 1, q + nu + 2, q + nu + 1);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  g.setIndex(idx);
+  g.userData.F = F;
+  return g;
+}
+/** A rounded rope along points (closed loops repeat their first points at the end). */
+function rope(pts, r, closed = false, seg = 8) {
+  const P = closed ? [...pts, pts[1], pts[2]] : pts;
+  return mergeParts([sweep(P, typeof r === 'function' ? r : () => r, seg)]);
+}
+/** Points of a shell's row v (or column lon) for ropes along its edges. */
+function shellRow(F, v, lon0 = -Math.PI, lon1 = Math.PI, n = 64, out = V()) {
+  const pts = [];
+  for (let i = 0; i <= n; i++) pts.push(F(lon0 + ((lon1 - lon0) * i) / n, v, V()).add(out));
+  return pts;
+}
+/**
+ * A brim: a thin sheet from root points out to outer points (same count), drawn on both
+ * sides, with a rounded rope along its outer edge so it has some thickness.
+ */
+function brimSheet(root, outer, edgeR, rows = 5, sag = 0, closed = false) {
+  const n = root.length, pos = [], idx = [];
+  for (let j = 0; j <= rows; j++) {
+    const w = j / rows;
+    for (let i = 0; i < n; i++) {
+      const p = root[i].clone().lerp(outer[i], w);
+      p.y -= sag * w * w;   // a soft curl down toward the edge
+      pos.push(p.x, p.y, p.z);
+    }
+  }
+  for (let j = 0; j < rows; j++) {
+    for (let i = 0; i + 1 < n; i++) {
+      const q = j * n + i;
+      idx.push(q, q + n, q + 1, q + 1, q + n, q + n + 1);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  const edge = outer.map((p) => p.clone().setY(p.y - sag));
+  return { sheet: g, edge: rope(edge, edgeR, closed) };
+}
+/** A cap-style front brim from the hat line: forward-facing D shape, pitched down. */
+function frontBrim(R, F, { B = 1.2, L = 0.74, pitch = 0.14, curl = 0.3, sag = 0.006, n = 28, inset = 0.003 }) {
+  const root = [], outer = [];
+  for (let i = 0; i <= n; i++) {
+    const lon = -B + (2 * B * i) / n;
+    const r = F(lon, 0, V());
+    r.addScaledVector(V(r.x, 0, r.z).normalize(), -inset);
+    const h = V(r.x, 0, r.z).normalize();
+    const dir = h.add(V(0, 0, 0.9)).normalize();
+    const len = R * L * Math.cos((Math.PI / 2) * (lon / B)) ** 0.7;
+    const o = r.clone().addScaledVector(dir, len);
+    o.y -= len * Math.tan(pitch) + curl * len * Math.abs(dir.x);
+    root.push(r); outer.push(o);
+  }
+  return brimSheet(root, outer, 0.0032, 5, sag);
+}
+
+const HAT_GEO = new Map();
+function hatGeometry(type, R) {
+  if (HAT_GEO.has(type)) return HAT_GEO.get(type);
+  const T = 0.0035;   // rolled edge radius
+  let out;
+  if (type === 'cap') {
+    // Six-panel ball cap: a soft crown that hugs the skull (a bit puffier on top, the front
+    // panels standing up), a curved brim, seams and a button.
+    const lat0 = (lon) => hatLat(lon);
+    const crown = headShell(R, {
+      lat0, nu: 56, nv: 14,
+      out: (lon, v) => R * (0.045 + 0.045 * Math.sin((v * Math.PI) / 2) + 0.04 * Math.max(0, Math.cos(lon)) ** 2 * Math.sin(v * Math.PI)),
+    });
+    const F = crown.userData.F;
+    const seams = [];
+    for (let k = 0; k < 6; k++) {
+      const lon = -Math.PI + (k / 6) * Math.PI * 2 + Math.PI / 6;
+      const pts = [];
+      for (let j = 0; j <= 16; j++) {
+        const p = F(lon, 0.06 + (j / 16) * 0.93, V());
+        pts.push(p.addScaledVector(p.clone().normalize(), 0.0009));
+      }
+      seams.push(sweep(pts, () => 0.0013, 5));
+    }
+    const top = F(0, 1, V());
+    const button = new THREE.SphereGeometry(R * 0.075, 14, 8).scale(1, 0.55, 1).translate(top.x, top.y + 0.002, top.z);
+    out = { crown, edge: rope(shellRow(F, 0), T, true), seams: mergeParts(seams), button, brim: frontBrim(R, F, {}) };
+  } else if (type === 'visor') {
+    // A head band with a big brim; the top of the head is open (hair shows).
+    const band = headShell(R, {
+      lat0: (lon) => hatLat(lon, 0.46) - 0.03, lat1: (lon) => hatLat(lon, 0.46) + 0.17, nv: 3, nu: 56,
+      out: () => R * 0.045,
+    });
+    const F = band.userData.F;
+    out = {
+      crown: band,
+      edge: mergeParts([rope(shellRow(F, 0), T, true), rope(shellRow(F, 1), T, true)].map(geoParts)),
+      brim: frontBrim(R, F, { B: 1.3, L: 0.8, pitch: 0.14, curl: 0.25 }),
+    };
+  } else if (type === 'bucket') {
+    // Soft round crown on a level rim, a band, and a brim sloping down all the way round.
+    const rimLat = (lon) => hatLat(lon, 0.38, 0.1);
+    const topY = R * 1.07, ring = R * 0.84;
+    const rim = (lon, o) => headPoint(R, lon, rimLat(lon), R * 0.05, o);
+    const crown = headShell(R, {
+      lat0: rimLat, nu: 56, nv: 14, out: () => R * 0.05,
+      warp: (p, lon, v) => {
+        rim(lon, p);
+        const edge = V(Math.sin(lon) * ring, topY, Math.cos(lon) * ring * 0.96 - R * 0.02);
+        if (v <= 0.72) {
+          const t = v / 0.72;
+          p.lerp(edge, t);
+          const bulge = R * 0.08 * Math.sin(Math.PI * t);
+          p.x += Math.sin(lon) * bulge; p.z += Math.cos(lon) * bulge;
+        } else {
+          const t = (v - 0.72) / 0.28;
+          p.copy(edge).lerp(V(0, topY + R * 0.03, -R * 0.02), t);
+          p.y = topY + R * 0.03 * Math.sin((Math.PI / 2) * t);
+        }
+      },
+      clear: 0.006,
+    });
+    const F = crown.userData.F;
+    const band = headShell(R, {
+      lat0: rimLat, nu: 56, nv: 2, out: () => R * 0.05,
+      warp: (p, lon, v) => { F(lon, 0.03 + v * 0.14, p); p.addScaledVector(V(Math.sin(lon), 0, Math.cos(lon)), 0.0016); },
+      clear: 0.006,
+    });
+    const root = [], outerPts = [];
+    for (let i = 0; i <= 64; i++) {
+      const lon = -Math.PI + (i / 64) * Math.PI * 2;
+      const r = F(lon, 0, V());
+      const h = V(r.x, 0, r.z).normalize();
+      const w = R * (0.5 + 0.06 * Math.cos(lon));
+      root.push(r.clone().addScaledVector(h, -0.002));
+      outerPts.push(r.clone().addScaledVector(h, w).add(V(0, -w * Math.tan(0.34), 0)));
+    }
+    out = { crown, band, edge: rope(root, 0.003, true), brim: brimSheet(root, outerPts, 0.003, 4, 0.004, true) };
+  } else if (type === 'flat') {
+    // Flat (ivy) cap: a low crown that slopes forward over a short stiff brim.
+    const lat0 = (lon) => hatLat(lon, 0.38, 0.06);
+    const crown = headShell(R, {
+      lat0, nu: 56, nv: 14,
+      out: (lon, v) => R * (0.05 + 0.12 * v),
+      warp: (p, lon, v) => {
+        // The top runs forward over the brim and is pressed flat, sloping down to the front:
+        // a wedge from the side.
+        p.z += R * 0.32 * v ** 1.1;
+        p.x *= 1 + 0.06 * v;
+        const lid = R * 1.02 - 0.42 * p.z, w = R * 0.08, x = (p.y - lid) / w;
+        p.y -= 0.88 * w * (x > 20 ? x : Math.log1p(Math.exp(x)));   // a soft (smooth) press
+      },
+      clear: 0.006,
+    });
+    const F = crown.userData.F;
+    out = { crown, edge: rope(shellRow(F, 0), T, true), brim: frontBrim(R, F, { B: 0.9, L: 0.3, pitch: 0.55, curl: 0.15, sag: 0.002 }) };
+  } else if (type === 'crown') {
+    // A gold crown sitting on the top of the head, tipped back a touch.
+    const lat0 = (lon) => hatLat(lon, 0.62, 0.46);
+    const H = R * 0.34;
+    const wall = headShell(R, {
+      lat0, lat1: lat0, nu: 64, nv: 2, out: () => 0.003, clear: 0.002,
+      warp: (p, lon, v) => { const h = V(p.x, 0, p.z).normalize(); p.y += H * v; p.addScaledVector(h, R * 0.1 * v); },
+    });
+    const F = wall.userData.F;
+    const spikes = [], balls = [];
+    for (let k = 0; k < 8; k++) {
+      const lon = (k / 8) * Math.PI * 2;
+      const p = F(lon, 1, V());
+      const h = V(p.x, 0, p.z).normalize();
+      const dir = V(0, 1, 0).addScaledVector(h, 0.25).normalize();
+      const cone = new THREE.ConeGeometry(R * 0.11, R * 0.3, 4, 1).translate(0, R * 0.15, 0);
+      const m = new THREE.Matrix4().compose(p, Q().setFromUnitVectors(UP, dir).multiply(Q().setFromAxisAngle(UP, -lon + Math.PI / 4)), V(1, 1, 0.35));
+      spikes.push(cone.applyMatrix4(m));
+      balls.push(new THREE.SphereGeometry(R * 0.05, 10, 8).translate(...p.clone().addScaledVector(dir, R * 0.31).toArray()));
+    }
+    const gemAt = F(0, 0.5, V());
+    out = {
+      crown: wall,
+      edge: mergeParts([rope(shellRow(F, 0), 0.004, true), rope(shellRow(F, 1), 0.004, true)].map(geoParts)),
+      spikes: mergeGeos(spikes), balls: mergeGeos(balls),
+      gem: new THREE.OctahedronGeometry(R * 0.085).scale(1, 1.2, 0.5).translate(gemAt.x, gemAt.y, gemAt.z + 0.004),
+    };
+  }
+  HAT_GEO.set(type, out);
+  return out;
+}
+/** Back to raw arrays (to merge several rope geometries). */
+function geoParts(g) {
+  return { pos: Array.from(g.attributes.position.array), idx: Array.from(g.index.array) };
+}
+function mergeGeos(gs) {
+  return mergeParts(gs.map((g) => (g.index ? geoParts(g) : geoParts(g.toNonIndexed().setIndex([...Array(g.attributes.position.count).keys()])))));
+}
+
 const POSTURE = {
   driver: { handX: 0.012, tilt: 0.56, side: 0.15, handZ: 0.33, stance: 0.215, shift: -0.06, hipY: 0.858, hipZ: -0.1, toeZ: 0.15 },
   wood: { handX: 0.012, tilt: 0.58, side: 0.12, handZ: 0.325, stance: 0.2, shift: -0.045, hipY: 0.857, hipZ: -0.1, toeZ: 0.15 },
@@ -1341,6 +1592,9 @@ export function createGolfer() {
   bones[BI.head].add(headInner);
   const head = new THREE.Mesh(shapeHead(new THREE.SphereGeometry(HR, 56, 40), HR), mats.head);
   headInner.add(head);
+  NOSE_GEO ||= noseGeometry(HR);
+  const nose = new THREE.Mesh(NOSE_GEO, mats.head);   // reads the head texture (skin, mask or fur)
+  headInner.add(nose);
   const faceSlot = new THREE.Group();   // glasses
   const hatSlot = new THREE.Group();    // hats, hoods, costume headwear
   headInner.add(faceSlot, hatSlot);
@@ -1393,6 +1647,7 @@ export function createGolfer() {
   let club = null, clubId = null, posture = POSTURE.iron;
   const addr = {
     ball: V(), P: V(), Q: Q(), clubQuat: Q(), pelvis: V(), feet: [V(), V()], footYaw: [0, 0], radius: 1, sh: [V(), V()], wrist: V(),
+    imp: { d: V(), th: 0, h: 0 },
   };
   const handLocal = [new THREE.Matrix4(), new THREE.Matrix4()];   // hands on the grip (handHolder space)
   let angle = 0, twirl = 0, putter = false, idle = false, stretch = 1, _phase = 'back';
@@ -1423,63 +1678,73 @@ export function createGolfer() {
   };
   const _e = new THREE.Euler(), _v1 = V(), _v2 = V(), _v3 = V(), _q1 = Q(), _q2 = Q(), _q3 = Q(), IDQ = Q();
 
-  // Modelled on the classic tour-pro move: a wide one-piece takeaway; a big shoulder turn
-  // (~95 degrees) over a restricted hip turn (~42); the downswing started by the lower body
-  // with a little knee-flex squat while the arms and wrists hold their angle; hips well open
-  // and the lead leg posting up at impact with the arms extended; then a tall, balanced
-  // finish facing the target with the trail foot up on its toe.
+  // Modelled on the classic tour-pro move: a wide one-piece takeaway (shoulders, arms and
+  // club moving away together); a big shoulder turn (~95 degrees) over a restricted hip turn
+  // (~42) with the head steady; the downswing started by the lower body (hips unwind and
+  // bump toward the target, a little knee-flex squat) while the arms and wrists hold their
+  // angle; hips ~40 degrees open at impact with the hands ahead of the ball and the lead
+  // leg posting up; both arms extended well past impact with the spine still bent over;
+  // then a tall, balanced finish facing the target with the trail foot up on its toe.
+  // All the numbers live in SW (module level) so the golfer lab can tune them live.
   let topA = 2.6;   // how far back the last backswing went (sets up the downswing)
-  const TOP = { turn: -1.66, hip: -0.74 };
   function backPose(b, ps) {
-    const k = smoothstep(0, 2.7, b);
+    const T = SW.top, k = smoothstep(0, 2.7, b);
+    // One-piece takeaway: the shoulders turn from the very first move, easing into the top.
+    const one = Math.sin((Math.PI / 2) * clamp(b / SW.topAt, 0, 1));
     return {
-      turn: TOP.turn * smoothstep(0, 2.65, b),
-      hipTurn: TOP.hip * smoothstep(0.35, 2.7, b),       // hips resist early in the takeaway
-      tilt: ps.tilt + 0.02 * k,
-      side: ps.side + 0.05 * k,                          // a touch of tilt away from the target
-      shiftX: -0.02 * k, heel: 0, dy: -0.004 * k,
-      leadKnee: 0.55 * smoothstep(0.6, 2.6, b),          // lead knee points in behind the ball
+      turn: T.turn * one,
+      hipTurn: T.hip * smoothstep(0.3, 2.6, b),          // hips resist early in the takeaway
+      tilt: ps.tilt + T.tilt * k,
+      side: ps.side + T.side * k,                        // a touch of tilt away from the target
+      shiftX: T.shift * k, heel: 0, dy: T.dy * k, roll: T.roll * k,
+      leadKnee: T.knee * smoothstep(0.6, 2.6, b),        // lead knee points in behind the ball
       trailKnee: 0,
     };
   }
   function followPose(f, ps) {
-    const fin = smoothstep(0.2, 2.3, f);
+    const I = SW.imp, F = SW.fin;
+    const up = smoothstep(F.upFrom, F.upTo, f);          // stays in posture through the release
     return {
-      turn: lerp(0.3, 1.72, smoothstep(0, 2.2, f)),
-      hipTurn: lerp(0.66, 1.45, smoothstep(0, 1.9, f)),
-      tilt: lerp(ps.tilt, 0.12, smoothstep(0.35, 2.2, f)),   // stands up tall
-      side: ps.side + 0.1 + 0.07 * Math.sin(Math.PI * clamp(f / 1.6, 0, 1)) - 0.08 * fin,
-      shiftX: lerp(0.055, 0.1, smoothstep(0, 1.4, f)),
-      heel: smoothstep(0, 1.35, f),
-      dy: lerp(0.006, 0.014, fin),
-      leadKnee: -0.25 * smoothstep(0, 1, f),
+      // The chest keeps turning hard through the ball (ease-out), so the arms stay extended in
+      // front of it instead of folding.
+      turn: lerp(I.turn, F.turn, easeOut(clamp(f / F.turnTo, 0, 1), F.turnPow)),
+      hipTurn: lerp(I.hip, F.hip, easeOut(clamp(f / F.hipTo, 0, 1), F.turnPow)),
+      tilt: lerp(ps.tilt + I.tilt, F.tilt, up),          // then stands up tall
+      side: lerp(ps.side + I.side, F.side, smoothstep(0.4, 2.3, f)),
+      shiftX: lerp(I.shift, F.shift, smoothstep(0, 1.4, f)),
+      heel: lerp(I.heel, 1, smoothstep(0, 1.35, f)),    // trail heel already peeling up at impact
+      dy: lerp(I.dy, F.dy, up),
+      roll: lerp(I.roll, F.roll, smoothstep(0.3, 2, f)), // lead hip up: the lead leg posts
+      leadKnee: lerp(I.knee, F.knee, smoothstep(0, 1, f)),   // lead leg posts up
       trailKnee: 0.35,                                   // trail knee kicks in toward the target
     };
   }
   function bodyAt(a, ph, ps) {
     const back = Math.max(0, -a), thru = Math.max(0, a);
     if (ph === 'down') {
-      // d: 0 at the top -> 1 at impact. Hips unwind first, shoulders catch up late.
+      // d: 0 at the top -> 1 at impact. The club accelerates (angle ~ 1 - u^2), so u ~ time
+      // through the downswing: hips and the bump lead, the shoulders and arms follow late.
       const T = backPose(topA, ps);
-      const d = clamp(1 - back / topA, 0, 1);
-      const hd = smoothstep(0, 0.8, d), sd = d ** 1.8;
+      const d = clamp(1 - back / topA, 0, 1), u = Math.sqrt(d);
+      const hd = smoothstep(0, SW.hipLead, u), sd = d ** SW.shLag;
       const imp = followPose(0, ps);
       return {
         turn: lerp(T.turn, imp.turn, sd),
         hipTurn: lerp(T.hipTurn, imp.hipTurn, hd),
-        tilt: lerp(T.tilt, imp.tilt, d),
-        side: lerp(T.side, imp.side, smoothstep(0.1, 1, d)),
-        shiftX: lerp(T.shiftX, imp.shiftX, smoothstep(0, 0.6, d)),
-        heel: 0,
+        tilt: lerp(T.tilt, imp.tilt, u),
+        side: lerp(T.side, imp.side, smoothstep(0.1, 1, u)),
+        shiftX: lerp(T.shiftX, imp.shiftX, smoothstep(0, 0.6, u)),
+        heel: imp.heel * smoothstep(0.75, 1, u),
+        roll: lerp(T.roll, imp.roll, smoothstep(0.35, 1, u)),
         // The squat: sit down into the ground early, then push up (post) through impact.
-        dy: lerp(T.dy, imp.dy, smoothstep(0.55, 1, d)) - 0.026 * Math.sin(Math.PI * clamp(d / 0.95, 0, 1)) ** 1.5,
-        leadKnee: lerp(T.leadKnee, imp.leadKnee, smoothstep(0, 0.5, d)),
-        trailKnee: lerp(T.trailKnee, imp.trailKnee, smoothstep(0.1, 0.8, d)),
+        dy: lerp(T.dy, imp.dy, smoothstep(0.7, 1, u)) - SW.squat * Math.sin(Math.PI * clamp(u / 0.98, 0, 1)) ** 1.2,
+        leadKnee: lerp(T.leadKnee, imp.leadKnee, smoothstep(0, 0.6, u)),
+        trailKnee: lerp(T.trailKnee, imp.trailKnee, smoothstep(0.2, 0.9, u)),
       };
     }
     if (a < 0) return backPose(back, ps);
     if (ph === 'follow') return followPose(thru, ps);
-    // A static pose past address (previews): blend in from address.
+    // A static pose past address (previews, walking back to address): blend in from address.
     const A = backPose(0, ps), F = followPose(thru, ps), w = smoothstep(0, 0.35, thru);
     const out = {};
     for (const k in A) out[k] = lerp(A[k], F[k], w);
@@ -1487,9 +1752,11 @@ export function createGolfer() {
   }
   function bodyParams(a, ph) {
     const ps = posture;
-    if (idle) return { turn: 0.1, hipTurn: 0.06, tilt: 0.05, side: -0.03, shiftX: 0, heel: 0, dy: 0, leadKnee: 0, trailKnee: 0 };
+    if (idle) return { turn: 0.1, hipTurn: 0.06, tilt: 0.05, side: -0.03, shiftX: 0, heel: 0, dy: 0, roll: 0, leadKnee: 0, trailKnee: 0 };
     if (putter) {
-      return { turn: clamp(a * 0.5, -0.32, 0.32), hipTurn: 0, tilt: ps.tilt, side: ps.side - a * 0.04, shiftX: 0, heel: 0, dy: 0, leadKnee: 0, trailKnee: 0 };
+      // Pendulum: the shoulders rock about the spine with the arms (the triangle stays
+      // intact), the hips and legs stay quiet.
+      return { turn: clamp(a * SW.puttRock, -0.6, 0.6), hipTurn: 0, tilt: ps.tilt, side: ps.side - a * 0.04, shiftX: 0, heel: 0, dy: 0, roll: 0, leadKnee: 0, trailKnee: 0 };
     }
     if (ph === 'back' && a < 0) topA = Math.max(0.3, -a);
     return bodyAt(a, ph, posture);
@@ -1501,7 +1768,7 @@ export function createGolfer() {
     if (idle) pP.set(0, REST.pelvis.y - 0.008, -0.012);
     else pP.set(addr.pelvis.x + P.shiftX, addr.pelvis.y + P.dy - 0.012 * P.heel, addr.pelvis.z + 0.02 * P.heel);
     // The hips hinge forward (most of the spine angle), then turn about the vertical.
-    qP.setFromEuler(_e.set(P.tilt * 0.8, P.hipTurn, P.side * 0.3, 'YXZ'));
+    qP.setFromEuler(_e.set(P.tilt * 0.8, P.hipTurn, P.side * 0.3 + P.roll, SW.pelOrder));
     // Shoulders turn about the tilted spine.
     qC.setFromEuler(_e.set(P.tilt, P.turn, P.side, 'ZXY'));
     qS1.slerpQuaternions(qP, qC, 0.32);
@@ -1551,6 +1818,25 @@ export function createGolfer() {
     for (const h of [clubHolder, handHolder]) { h.position.copy(clubLocal); h.quaternion.copy(inv); }
     addr.clubQuat.copy(inv);
     faceMark.position.copy(club.face);
+    // Impact with the hands ahead: the swing centre moves `press` toward the target (and a
+    // little along the plane), the wrists keep `lag` of their angle, and the arm angle is
+    // solved so the clubface still meets the ball exactly. Everything turns about the
+    // plane's normal, so it is a flat problem in the plane's x / y.
+    {
+      const sP = putter ? 0 : SW.press[club.kind] * BS, h = putter ? 0 : SW.lag[club.kind];
+      const W2 = wristLocal, F0 = O.clone().add(club.face).sub(addr.P).applyQuaternion(inv);
+      const C2 = F0.clone().sub(W2);
+      const xh = V(1, 0, 0).applyQuaternion(inv);                   // the target direction, in the plane
+      const Rx = W2.x + C2.x * Math.cos(h) - C2.y * Math.sin(h), Ry = W2.y + C2.x * Math.sin(h) + C2.y * Math.cos(h);
+      const rho = Math.hypot(Rx, Ry);
+      const ax = F0.x - sP * xh.x, ay = F0.y - sP * xh.y;
+      const disc = Math.max(0, rho * rho - ax * ax);
+      const v1 = ay - Math.sqrt(disc), v2 = ay + Math.sqrt(disc);
+      const v = Math.abs(v1) < Math.abs(v2) ? v1 : v2;               // pivot offset along the plane's y
+      addr.imp.d.copy(xh).multiplyScalar(sP).add(V(0, v, 0)).applyQuaternion(addr.Q);
+      addr.imp.h = h;
+      addr.imp.th = Math.atan2(ay - v, ax) - Math.atan2(Ry, Rx);
+    }
     // The grip (club head frame): lead hand with the back of the hand to the target, turned
     // a little "strong" so two knuckles show; trail hand its mirror image, palm to the
     // target, so both thumbs sit on top pointing down the shaft and the trail palm covers
@@ -1572,16 +1858,32 @@ export function createGolfer() {
   }
 
   // ---------------------------------------------------------------- swing
-  const _qa = Q(), _pv = V();
+  const _qa = Q(), _qb = Q(), _pv = V(), XAX = V(1, 0, 0);
   /** How far the swing plane is turned about the vertical (0 through impact). */
   function planeYaw(a) {
     if (putter) return 0;
-    const top = -0.22 * smoothstep(1.4, 2.7, topA);
+    const top = SW.yawTop * smoothstep(1.4, 2.7, topA);
     if (a < 0) {
       if (_phase === 'down') return top * smoothstep(0.35, 1, -a / topA);
-      return -0.22 * smoothstep(1.4, 2.7, -a);
+      return SW.yawTop * smoothstep(1.4, 2.7, -a);
     }
-    return _phase === 'follow' || a > 0.4 ? 0.75 * smoothstep(0.7, 2.5, a) : 0;
+    return _phase === 'follow' || a > 0.4 ? SW.yawFin * smoothstep(SW.yawFinOn[0], SW.yawFinOn[1], a) : 0;
+  }
+  /** How far the swing plane is stood up about the target line (0 through impact). */
+  function planeTilt(a) {
+    if (putter) return 0;
+    if (a < 0) {
+      if (_phase === 'down') return SW.tiltTop * smoothstep(0.8, 2.6, topA) * smoothstep(0.35, 1, -a / topA);
+      return SW.tiltTop * smoothstep(0.8, 2.6, -a);
+    }
+    return _phase === 'follow' || a > 0.4 ? SW.tiltFin * smoothstep(0.8, 2.5, a) : 0;
+  }
+  /** How much of the impact set-up (hands ahead, shaft lean) applies at this point. */
+  function impactW(a) {
+    if (putter || idle) return 0;
+    if (_phase === 'down') return 1 - smoothstep(0, 1.5, -a);
+    if (_phase === 'follow') return 1 - smoothstep(0, 1.1, a);
+    return 0;
   }
 
   function handsFromRig() {
@@ -1591,7 +1893,7 @@ export function createGolfer() {
   }
   function armAngle(a) {
     if (putter || a >= -0.8) return a;
-    const b = -a, b0 = 0.8, w = 0.7, k = 0.12;   // smooth (C1) ease from 1:1 to 0.88:1
+    const b = -a, b0 = 0.8, w = 0.7, k = SW.armK;   // smooth (C1) ease from 1:1 to (1 - k):1
     return -(b < b0 + w ? b - (k * (b - b0) ** 2) / (2 * w) : b - k * (b - b0 - w / 2));
   }
   const rigM = new THREE.Matrix4(), _hm = new THREE.Matrix4();
@@ -1602,19 +1904,43 @@ export function createGolfer() {
   const WP = { def: 0.3, bend: 0.5, roll: 0.2 };
   const NEUTRAL = [V(0.25, -1, 0.3).normalize(), V(-0.25, -1, 0.3).normalize()];
 
+  const _m = V(), _c0 = V(), _c1 = V(), _u = V(), _t = V();
+  /** Move the swing pivot (by weight w) so both hands are at arm's length from their shoulders. */
+  function armsReach(w) {
+    _m.addVectors(handP[0], handP[1]).multiplyScalar(0.5);
+    const L = UPPER_ARM + FOREARM, R0 = L * SW.extR[0], R1 = L * SW.extR[1];   // (the clavicles reach a little further)
+    shoulderBase(0, _c0).sub(handP[0]).add(_m);   // where the midpoint must be R0 from
+    shoulderBase(1, _c1).sub(handP[1]).add(_m);
+    _u.subVectors(_c1, _c0);
+    const d = _u.length();
+    if (d < 1e-5) return false;
+    _u.divideScalar(d);
+    const x = (d * d + R0 * R0 - R1 * R1) / (2 * d), r2 = R0 * R0 - x * x;
+    if (r2 <= 0) return false;
+    _c0.addScaledVector(_u, x);                     // centre of the circle of solutions
+    _t.subVectors(_m, _c0);
+    _t.addScaledVector(_u, -_t.dot(_u));
+    if (_t.lengthSq() < 1e-10) return false;
+    _t.setLength(Math.sqrt(r2)).add(_c0).sub(_m);   // shift from the midpoint to the circle
+    swingPivot.position.addScaledVector(_t, w);
+    return true;
+  }
+
   function applySwing() {
     if (!club) return;
     const a = idle ? 0 : angle;
     // The arms swing a bit less than the club high in the backswing (the wrists make up
     // the rest), so the lead arm stays across the chest instead of reaching for the sky.
-    swing.rotation.z = armAngle(a);
+    const iw = impactW(a);
+    swing.rotation.z = armAngle(a) + addr.imp.th * iw;
     let hinge = 0;
     if (!putter && !idle) {
       // Wide takeaway: the wrists only set once the hands pass hip height; in the downswing
-      // they hold the angle (lag) and release late, square at impact.
-      const set = (b) => HINGE * smoothstep(0.55, 2.35, b);
+      // they hold the angle (lag) and release late, the shaft still leaning forward at impact.
+      const set = (b) => SW.hinge * smoothstep(SW.hingeOn[0], SW.hingeOn[1], b);
       if (a < 0) hinge = _phase === 'down' ? -set(topA) * smoothstep(0.05, 0.75, (-a / topA) * 2.2) : -set(-a);
-      else hinge = 1.8 * smoothstep(0.6, 2.4, a);
+      else hinge = SW.rehinge * smoothstep(0.6, 2.4, a);
+      hinge += addr.imp.h * iw;
     }
     wrist.rotation.z = hinge;
     wrist.position.copy(addr.wrist);
@@ -1646,16 +1972,19 @@ export function createGolfer() {
     } else {
       // The swing plane turns a little with the body away from impact, so the hands get
       // up behind the trail shoulder at the top and wrap round to a high finish.
-      const yaw = planeYaw(a);
-      if (yaw) {
-        _qa.setFromAxisAngle(UP, yaw);
+      const yaw = planeYaw(a), pt = planeTilt(a);
+      if (yaw || pt) {
+        // Turn the plane about the vertical through the hips, and stand it up a little about
+        // the target line through the shoulders (hands high at the top and at the finish).
+        _qa.setFromAxisAngle(UP, yaw).multiply(_qb.setFromAxisAngle(XAX, pt));
         _pv.set(addr.pelvis.x, addr.P.y, addr.pelvis.z);
-        swingPivot.position.copy(addr.P).sub(_pv).applyQuaternion(_qa).add(_pv);
-        swingPivot.quaternion.copy(_qa).multiply(addr.Q);
+        swingPivot.position.copy(addr.P).sub(_pv).applyQuaternion(_qa.setFromAxisAngle(UP, yaw)).add(_pv);
+        swingPivot.quaternion.setFromAxisAngle(UP, yaw).multiply(_qb).multiply(addr.Q);
       } else {
         swingPivot.position.copy(addr.P);
         swingPivot.quaternion.copy(addr.Q);
       }
+      if (iw) swingPivot.position.addScaledVector(addr.imp.d, iw);
     }
     handsFromRig();
     if (!idle && !putter && Math.abs(a) > 0.05) {
@@ -1670,13 +1999,18 @@ export function createGolfer() {
         const R = (UPPER_ARM + FOREARM) * (s === 0 ? 0.985 : 0.97);
         const b = A.dot(_v1), dd = _v1.lengthSq(), c = A.lengthSq() - R * R;
         const disc = b * b - dd * c;
-        if (A.clone().add(_v1).length() > R && disc > 0) k = Math.min(k, (-b + Math.sqrt(disc)) / dd);
+        if (disc > 0) k = Math.min(k, (-b + Math.sqrt(disc)) / dd);
       }
       k = Math.max(0.7, k);
-      if (k < 1) {
+      if (k !== 1) {
         wrist.position.copy(addr.wrist).multiplyScalar(lerp(1, k, smoothstep(0.05, 1.1, Math.abs(a))));
         handsFromRig();
       }
+      // Through the release both arms are fully extended: slide the swing so the hands sit
+      // at arm's length from BOTH shoulders (the nearest such spot), fading in after impact
+      // and out as the arms fold into the finish.
+      const xw = _phase === 'follow' ? SW.extW * smoothstep(0.05, 0.5, a) * (1 - smoothstep(SW.extEnd[0], SW.extEnd[1], a)) : 0;
+      if (xw > 0 && armsReach(xw)) handsFromRig();
     }
     if (idle) {
       // Lead hand resting on the hip, fingers forward, elbow out.
@@ -1727,7 +2061,7 @@ export function createGolfer() {
       shoulderBase(s, Sh);
       _v1.subVectors(handP[s], Sh).normalize().applyQuaternion(qCinv);
       qD.setFromUnitVectors(NEUTRAL[s], _v1);
-      qClav.slerpQuaternions(IDQ, qD, idle ? 0.08 : 0.2).premultiply(st.qC);
+      qClav.slerpQuaternions(IDQ, qD, idle ? 0.08 : SW.clav).premultiply(st.qC);
       Sh.copy(OFF.sh[s]).applyQuaternion(qClav).add(clavP);
       // Elbow direction: mostly what the hand's roll asks for (so the forearm doesn't
       // corkscrew), blended with "elbows down toward the hips".
@@ -1769,7 +2103,7 @@ export function createGolfer() {
     if (idle) look.set(0.15, 1.15, 3);
     else {
       look.copy(addr.ball);
-      const watch = putter ? smoothstep(0.25, 0.6, a) : smoothstep(0.6, 1.9, a);
+      const watch = putter ? smoothstep(0.45, 0.95, a) : smoothstep(SW.watch[0], SW.watch[1], a);
       if (watch > 0) look.lerp(_v1.set(addr.ball.x + 25, putter ? 0 : 8, addr.ball.z + 3), watch);
     }
     const hc = _v2.copy(HEAD_OFF).applyQuaternion(st.qC).add(st.pN).add(_v3.copy(OFF.h).applyQuaternion(st.qC));
@@ -1777,7 +2111,7 @@ export function createGolfer() {
     const upC = V(0, 1, 0).applyQuaternion(st.qC);
     const fx = V().crossVectors(upC, fz).normalize(), fy = V().crossVectors(fz, fx);
     _q1.setFromRotationMatrix(_bm.makeBasis(fx, fy, fz));
-    if (!idle) _q1.multiply(_q2.setFromAxisAngle(V(1, 0, 0), -0.36 * (1 - 0.6 * smoothstep(0.6, 1.9, a))));   // eyes do part of the looking down
+    if (!idle) _q1.multiply(_q2.setFromAxisAngle(V(1, 0, 0), -0.36 * (1 - 0.6 * smoothstep(SW.watch[0], SW.watch[1], a))));   // eyes do part of the looking down
     // Keep the head within what a neck can do relative to the chest.
     _q2.copy(st.qC).invert().multiply(_q1);
     const ang = 2 * Math.acos(clamp(Math.abs(_q2.w), 0, 1));
@@ -2276,8 +2610,36 @@ export function createGolfer() {
     cape.geo.attributes.normal.needsUpdate = true;
   }
 
-  /** Glasses (3D, sitting on the painted eyes). */
+  /**
+   * Glasses: lenses centred on the painted eyes, the bridge resting on the nose, and arms that
+   * follow the side of the head back to the ears. All placed with headPoint / facePoint, so
+   * they sit on the head's real surface.
+   */
   const GK = HR / 0.215;
+  // Lens outlines in the lens plane (units of HR; x out from the nose, y up), per style.
+  const LENS = {
+    round: { tube: 0.0024, shape: (t) => [0.145 * Math.cos(t), 0.145 * Math.sin(t)] },
+    specs: { tube: 0.0042, shape: (t) => superEllipse(t, 0.165, 0.13, 4) },
+    shades: { tube: 0.0038, shape: (t) => { const [x, y] = superEllipse(t, 0.17, 0.135, 3.4); return [x * (1 + 0.1 * Math.sign(y) * (y / 0.135) ** 2), y]; } },
+    aviator: { tube: 0.0018, shape: (t) => { const [x, y] = superEllipse(t, 0.155, 0.12, 2.4); return [x, y < 0 ? y * (1.35 + 0.25 * (x / 0.155)) : y]; } },
+  };
+  function superEllipse(t, a, b, n) {
+    const c = Math.cos(t), s = Math.sin(t);
+    return [a * Math.sign(c) * Math.abs(c) ** (2 / n), b * Math.sign(s) * Math.abs(s) ** (2 / n)];
+  }
+  // Temple arm: a curved tube that hugs the head from the frame back over the ear, then
+  // hooks down behind it.
+  function templeArm(sx, lon0, lat0, radius, out0 = 0.0115) {
+    const pts = [];
+    const lonEar = Math.PI / 2 + 0.22, latEar = FACE.ear.lat + 0.13;
+    for (let i = 0; i <= 10; i++) {
+      const t = i / 10;
+      pts.push(headPoint(HR, sx * (lon0 + (lonEar - lon0) * t), lat0 + (latEar - lat0) * t * t, out0 + (0.004 - out0) * t));
+    }
+    pts.push(headPoint(HR, sx * (lonEar + 0.2), latEar - 0.12, 0.0035));
+    pts.push(headPoint(HR, sx * (lonEar + 0.28), latEar - 0.27, 0.003));
+    return new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 40, radius, 6), mats.frame);
+  }
   function buildFace(glassesId) {
     faceSlot.clear();
     const gl = GLASSES.find((g) => g.id === glassesId);
@@ -2286,31 +2648,19 @@ export function createGolfer() {
     if (gl.lens) mats.lens.color.setHex(gl.lens);
     mats.lens.opacity = 0.85;
     const { lon, lat } = FACE.eye;
-    // Temple arm: a curved tube that hugs the head from the frame back over the ear, then
-    // hooks down behind it (a straight rod would cut through the head and vanish).
-    const temple = (sx, lon0, lat0, radius) => {
-      const pts = [];
-      const lonEar = Math.PI / 2 + 0.22, latEar = FACE.ear.lat + 0.13;
-      for (let i = 0; i <= 10; i++) {
-        const t = i / 10;
-        pts.push(headPoint(HR, sx * (lon0 + (lonEar - lon0) * t), lat0 + (latEar - lat0) * t * t, (0.016 - 0.008 * t) * GK));
-      }
-      pts.push(headPoint(HR, sx * (lonEar + 0.2), latEar - 0.12, 0.006 * GK));
-      pts.push(headPoint(HR, sx * (lonEar + 0.28), latEar - 0.27, 0.004 * GK));
-      return new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 40, radius, 6), mats.frame);
-    };
     if (gl.id === 'sport') {
-      // A wraparound shield shaped to the head (tinted, see-through), a thin frame along its
-      // top edge, and arms back to the ears.
+      // A wraparound shield shaped to the face (tinted, see-through) with a notch over the
+      // nose, a thin frame along its top edge, and arms back to the ears.
       const W = 1.32, lat0 = lat - 0.1, lat1 = lat + 0.085, NU = 48, NV = 6;
-      const pos = [], idx = [];
+      const pos = [], idx = [], q = V();
       for (let j = 0; j <= NV; j++) {
         for (let i = 0; i <= NU; i++) {
           const u = i / NU, v = j / NV;
           const lo = -W + 2 * W * u;
-          // The shield's lower edge lifts toward the sides, like real sport glasses.
-          const la = lat0 + (lat1 - lat0) * v + (1 - v) * 0.06 * (lo / W) ** 2;
-          const q = headPoint(HR, lo, la, 0.02 * GK);
+          // The lower edge lifts toward the sides and over the nose, like real sport glasses.
+          const notch = Math.max(0, 1 - (lo / 0.2) ** 2) ** 2 * 0.1;
+          const la = lat0 + notch + (lat1 - lat0 - notch) * v + (1 - v) * 0.06 * (lo / W) ** 2;
+          facePoint(HR, lo, la, 0.014, q);
           pos.push(q.x, q.y, q.z);
         }
       }
@@ -2326,110 +2676,78 @@ export function createGolfer() {
       visor.material.side = THREE.DoubleSide;
       visor.material.opacity = 0.55;
       const top = [];
-      for (let i = 0; i <= 40; i++) top.push(headPoint(HR, -W + 2 * W * (i / 40), lat1, 0.021 * GK));
-      const band = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(top), 60, 0.0045 * GK, 6), mats.frame);
+      for (let i = 0; i <= 40; i++) top.push(facePoint(HR, -W + 2 * W * (i / 40), lat1, 0.0145));
+      const band = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(top), 60, 0.0032, 6), mats.frame);
       faceSlot.add(visor, band);
-      for (const sx of [-1, 1]) faceSlot.add(temple(sx, W - 0.02, lat1 - 0.01, 0.005 * GK));
+      for (const sx of [-1, 1]) faceSlot.add(templeArm(sx, W - 0.02, lat1 - 0.01, 0.0035, 0.0145));
       return;
     }
-    const r = HR * (gl.id === 'aviator' ? 0.135 : 0.14);
-    const tube = (gl.id === 'round' || gl.id === 'specs' ? 0.0075 : 0.005) * GK;
+    const L = LENS[gl.id] || LENS.round;
+    const N = 40, inner = [];
     for (const sx of [-1, 1]) {
-      const c = headPoint(HR, sx * lon, lat, 0.016 * GK);
-      const rim = new THREE.Mesh(new THREE.TorusGeometry(r, tube, 10, 36), mats.frame);
-      rim.position.copy(c);
-      rim.rotation.set(-lat, sx * lon, 0, 'YXZ');
-      if (gl.id === 'aviator') rim.scale.set(1, 1.12, 1);
-      faceSlot.add(rim);
+      // Lens frame: centred over the eye, turned out a little less than the head curves (a
+      // frame wraps less than a skull), tipped with the face.
+      const c = headPoint(HR, sx * lon, lat, 0.0115);
+      const frame = new THREE.Object3D();
+      frame.position.copy(c);
+      frame.rotation.set(-lat * 0.6, sx * lon * 0.72, 0, 'YXZ');
+      frame.updateMatrix();
+      const pt = (x, y) => V(sx * x * HR, y * HR, 0).applyMatrix4(frame.matrix);
+      const ring = [];
+      const shape = new THREE.Shape();
+      let halfW = 0;
+      for (let i = 0; i <= N; i++) {
+        const [x, y] = L.shape((i / N) * Math.PI * 2);
+        ring.push(pt(x, y));
+        halfW = Math.max(halfW, Math.abs(x));
+        if (i === 0) shape.moveTo(sx * x * HR, y * HR); else shape.lineTo(sx * x * HR, y * HR);
+      }
+      faceSlot.add(new THREE.Mesh(rope(ring, L.tube, true, 6), mats.frame));
       if (gl.lens) {
-        const lens = new THREE.Mesh(new THREE.CircleGeometry(r, 28), mats.lens);
-        lens.position.copy(c);
-        lens.rotation.copy(rim.rotation);
-        lens.scale.copy(rim.scale);
+        const lens = new THREE.Mesh(new THREE.ShapeGeometry(shape), mats.lens);
+        lens.matrixAutoUpdate = false;
+        lens.matrix.copy(frame.matrix);
         faceSlot.add(lens);
       }
+      inner.push(pt(-halfW * 0.97, 0.03));
       // Arm from the outer edge of the rim, round the side of the head to the ear.
-      faceSlot.add(temple(sx, lon + (r / HR) * (gl.id === 'aviator' ? 1.05 : 1.12), lat + 0.02, tube * 0.8));
+      faceSlot.add(templeArm(sx, lon + halfW * 1.08, lat + 0.03, L.tube * 0.8));
     }
-    const bridge = new THREE.Mesh(new THREE.TorusGeometry(HR * 0.09, tube * 0.8, 6, 14, Math.PI), mats.frame);
-    bridge.position.copy(headPoint(HR, 0, lat + 0.02, 0.014 * GK));
-    faceSlot.add(bridge);
+    // Bridge over the nose: from one lens to the other, resting on the nose.
+    const on = 0.001 + L.tube;   // the bridge's underside touches the skin / top of the nose
+    const bridge = [inner[0], facePoint(HR, -0.1, lat + 0.055, on), facePoint(HR, 0, lat + 0.065, on), facePoint(HR, 0.1, lat + 0.055, on), inner[1]];
+    faceSlot.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(bridge), 16, L.tube * 0.8, 6), mats.frame));
+    if (gl.id === 'aviator') {
+      // The aviator's straight top bar.
+      const a = inner[0].clone().add(V(0, 0.011, 0)), b = inner[1].clone().add(V(0, 0.011, 0));
+      faceSlot.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.LineCurve3(a, b), 4, L.tube * 0.8, 6), mats.frame));
+    }
   }
 
-  /** Hats are sized to the head radius; the cap sits back so the brows show. */
+  /** Hats: built on the head surface (see hatGeometry), coloured with mats.hat. */
   const seamMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 });
+  let goldMat = null, gemMat = null;
   function buildHat(type) {
     hatSlot.clear();
+    if (type === 'none') return;
+    const id = HATS.find((h) => h.id === type) ? type : 'cap';
+    const G = hatGeometry(id, HR);
     const m = mats.hat;
-    const R = HR;
-    const tilt = new THREE.Group();
-    tilt.rotation.x = -0.44;      // front edge rides up above the brows
-    hatSlot.add(tilt);
-    if (type === 'cap' || !HATS.find((h) => h.id === type)) {
-      const crown = new THREE.Mesh(shapeHead(new THREE.SphereGeometry(R * 1.05, 40, 16, 0, Math.PI * 2, 0, Math.PI * 0.5), R * 1.05), m);
-      crown.scale.set(1, 1.06, 1);
-      const button = new THREE.Mesh(new THREE.SphereGeometry(R * 0.07, 12, 8), m);
-      button.position.y = R * 1.1;
-      seamMat.color.copy(m.color).multiplyScalar(0.75);
-      for (let i = 0; i < 3; i++) {
-        const seam = new THREE.Mesh(new THREE.TorusGeometry(R * 1.055, 0.0018, 4, 40, Math.PI), seamMat);
-        seam.rotation.set(0, (i / 3) * Math.PI, 0);
-        seam.scale.y = 1.06;
-        tilt.add(seam);
-      }
-      const brimS = new THREE.Shape();
-      brimS.moveTo(-R * 0.82, 0);
-      brimS.quadraticCurveTo(-R * 0.8, R * 0.62, 0, R * 0.72);
-      brimS.quadraticCurveTo(R * 0.8, R * 0.62, R * 0.82, 0);
-      brimS.quadraticCurveTo(0, R * 0.3, -R * 0.82, 0);
-      const brim = new THREE.Mesh(new THREE.ExtrudeGeometry(brimS, { depth: 0.004, bevelEnabled: true, bevelThickness: 0.003, bevelSize: 0.003, bevelSegments: 2, curveSegments: 16 }), m);
-      brim.rotation.x = Math.PI / 2 + 0.3;
-      brim.position.set(0, 0.003, R * 0.8);
-      tilt.add(crown, button, brim);
-    } else if (type === 'visor') {
-      const band = new THREE.Mesh(new THREE.CylinderGeometry(R * 1.02, R * 1.03, R * 0.22, 40, 1, true), m);
-      band.material.side = THREE.DoubleSide;
-      band.position.y = R * 0.12;
-      const brimS = new THREE.Shape();
-      brimS.moveTo(-R * 0.82, 0);
-      brimS.quadraticCurveTo(0, R * 0.95, R * 0.82, 0);
-      brimS.quadraticCurveTo(0, R * 0.3, -R * 0.82, 0);
-      const brim = new THREE.Mesh(new THREE.ExtrudeGeometry(brimS, { depth: 0.004, bevelEnabled: true, bevelThickness: 0.003, bevelSize: 0.003, bevelSegments: 2 }), m);
-      brim.rotation.x = Math.PI / 2 + 0.25;
-      brim.position.set(0, R * 0.03, R * 0.8);
-      tilt.add(band, brim);
-    } else if (type === 'bucket') {
-      tilt.rotation.x = -0.12;
-      const top = new THREE.Mesh(new THREE.CylinderGeometry(R * 0.86, R * 1.06, R * 0.62, 40), m);
-      top.position.y = R * 0.42;
-      const brim = new THREE.Mesh(new THREE.CylinderGeometry(R * 1.5, R * 1.08, R * 0.2, 48, 1, true), m);
-      brim.material.side = THREE.DoubleSide;
-      brim.position.y = R * 0.08;
-      const band = new THREE.Mesh(new THREE.CylinderGeometry(R * 1.065, R * 1.07, R * 0.12, 40, 1, true), mats.dark);
-      band.position.y = R * 0.2;
-      tilt.add(top, brim, band);
-    } else if (type === 'flat') {
-      const cap = new THREE.Mesh(shapeHead(new THREE.SphereGeometry(R * 1.1, 40, 14, 0, Math.PI * 2, 0, Math.PI * 0.5), R * 1.1), m);
-      cap.scale.set(1, 0.6, 1.12);
-      cap.position.set(0, R * 0.1, R * 0.05);
-      tilt.add(cap);
-    } else if (type === 'crown') {
-      tilt.rotation.x = -0.1;
-      const gold = new THREE.MeshStandardMaterial({ color: 0xffc82e, roughness: 0.25, metalness: 0.8, emissive: 0x332200 });
-      const band = new THREE.Mesh(new THREE.CylinderGeometry(R * 0.7, R * 0.68, R * 0.36, 32, 1, true), gold);
-      band.material.side = THREE.DoubleSide;
-      band.position.y = R * 0.95;
-      tilt.add(band);
-      for (let i = 0; i < 6; i++) {
-        const a = (i / 6) * Math.PI * 2;
-        const spike = new THREE.Mesh(new THREE.ConeGeometry(R * 0.12, R * 0.3, 10), gold);
-        spike.position.set(Math.sin(a) * R * 0.7, R * 1.27, Math.cos(a) * R * 0.7);
-        tilt.add(spike);
-      }
-      const gem = new THREE.Mesh(new THREE.OctahedronGeometry(R * 0.1), new THREE.MeshStandardMaterial({ color: 0xe53935, roughness: 0.1, metalness: 0.2 }));
-      gem.position.set(0, R * 0.95, R * 0.71);
-      tilt.add(gem);
+    m.side = THREE.DoubleSide;   // brims and the visor band are open sheets
+    const add = (geo, mat) => { if (geo) hatSlot.add(new THREE.Mesh(geo, mat)); };
+    if (id === 'crown') {
+      goldMat ||= new THREE.MeshStandardMaterial({ color: 0xffc82e, roughness: 0.25, metalness: 0.8, emissive: 0x332200, side: THREE.DoubleSide });
+      gemMat ||= new THREE.MeshStandardMaterial({ color: 0xe53935, roughness: 0.1, metalness: 0.2 });
+      add(G.crown, goldMat); add(G.edge, goldMat); add(G.spikes, goldMat); add(G.balls, goldMat); add(G.gem, gemMat);
+      return;
     }
+    seamMat.color.copy(m.color).multiplyScalar(0.78);
+    add(G.crown, m);
+    add(G.edge, m);
+    add(G.seams, seamMat);
+    add(G.button, m);
+    add(G.band, mats.dark);
+    if (G.brim) { add(G.brim.sheet, m); add(G.brim.edge, m); }
   }
 
   // ---------------------------------------------------------------- placement
@@ -2489,7 +2807,9 @@ export function createGolfer() {
   function setGhost(alpha, force = false) {
     if (!force && Math.abs(alpha - ghost) < 0.01) return;
     ghost = alpha;
+    // The club itself stays solid: a see-through club head reads as a dark ring round the ball.
     const seen = new Set();
+    clubHolder.traverse((o) => { if (o.material) for (const m of [].concat(o.material)) seen.add(m); });
     root.traverse((o) => {
       if (!o.isMesh || o.userData.depthTwin) return;
       const ms = Array.isArray(o.material) ? o.material : [o.material];
@@ -2516,7 +2836,7 @@ export function createGolfer() {
     slots: { hat: hatSlot, face: faceSlot, back: backSlot, tail: tailSlot, leadHand: leadHandSlot, trailHand: trailHandSlot, head: headInner },
     get stance() { return { addr, posture }; },
     recompute() { computeAddress(); },
-    WP,
+    WP, SW,
   };
   return {
     root, setSwing, setOutfit, setAddress, setClub, placeAt, setTwirl, setIdle, faceWorld,

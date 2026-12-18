@@ -351,14 +351,15 @@ export function faceTexture({ skin, hair, beard = 'none', eyes = 0x5a3a22, mask 
 
 /**
  * The head shape: a sphere with a gently narrowing jaw and slightly flatter back.
- * Applied to the head and to shells that hug it (hair, beard) so they stay flush.
+ * Everything that sits on the head (hats, glasses, beards, hoods) is placed with the same
+ * analytic functions below (headPoint, facePoint, headInside), so it always fits the skull.
  */
+const jawK = (ny) => (ny < 0 ? 1 - 0.17 * ny * ny : 1 - 0.03 * ny * ny);
 export function shapeHead(geo, R) {
   const p = geo.attributes.position;
   for (let i = 0; i < p.count; i++) {
     const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
-    const ny = y / R;
-    const k = ny < 0 ? 1 - 0.17 * ny * ny : 1 - 0.03 * ny * ny;
+    const k = jawK(y / R);
     p.setXYZ(i, x * k, y, (z < 0 ? z * 0.93 : z) * k);
   }
   geo.computeVertexNormals();
@@ -368,14 +369,91 @@ export function shapeHead(geo, R) {
 /** Point on the (shaped) head surface at a longitude/latitude, pushed out by `out`. */
 export function headPoint(R, lon, lat, out = 0, v = new THREE.Vector3()) {
   const y = Math.sin(lat) * R;
-  const ny = y / R;
-  const k = ny < 0 ? 1 - 0.17 * ny * ny : 1 - 0.03 * ny * ny;
+  const k = jawK(y / R);
   const r = Math.cos(lat) * R;
   let z = Math.cos(lon) * r;
   if (z < 0) z *= 0.93;
   v.set(Math.sin(lon) * r * k, y, z * k);
   const n = v.clone().normalize();
   return v.addScaledVector(n, out);
+}
+
+/**
+ * How far a point is inside the bare skull (< 0 inside, > 0 outside), in model units,
+ * roughly: the inverse of headPoint's shaping. Used to keep hat shells clear of the head.
+ */
+export function headInside(R, p) {
+  const k = jawK(Math.max(-1, Math.min(1, p.y / R)));
+  const x = p.x / k, z = (p.z < 0 ? p.z / 0.93 : p.z) / k;
+  return Math.hypot(x, p.y, z) - R;
+}
+
+/** Push a point that is closer to the head than `margin` out along the ray from the centre. */
+export function pushOffHead(R, v, margin) {
+  if (headInside(R, v) >= margin) return v;
+  const len = v.length();
+  if (len < 1e-9) return v.set(0, R + margin, 0);
+  const d = v.clone().divideScalar(len);
+  let lo = len, hi = R * 1.6 + margin;
+  for (let k = 0; k < 24; k++) {
+    const m = (lo + hi) / 2;
+    if (headInside(R, v.copy(d).multiplyScalar(m)) < margin) lo = m; else hi = m;
+  }
+  return v.copy(d).multiplyScalar(hi);
+}
+
+// The nose: a small rounded bump (narrow bridge between the eyes, a round ball at the tip)
+// built as its own little mesh that reads the head texture, so it is always skin (or mask,
+// or fur) coloured. Radians across the face and model units out of the skin.
+export const NOSE = { top: 0.07, tip: -0.19, base: -0.29, wBridge: 0.05, wTip: 0.105, h: 0.021 };
+const sstep = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+/** Nose height above the skin at a longitude/latitude (0 off the nose). Scales with R / 0.15. */
+export function noseHeight(R, lon, lat) {
+  if (lat > NOSE.top || lat < NOSE.base) return 0;
+  const up = sstep(NOSE.top, NOSE.tip, lat), down = sstep(NOSE.base, NOSE.tip + 0.04, lat);
+  const w = NOSE.wBridge + (NOSE.wTip - NOSE.wBridge) * up;
+  const x = lon / w;
+  if (Math.abs(x) >= 1) return 0;
+  const across = (1 - x * x) ** 2;
+  return (R / 0.15) * NOSE.h * up ** 1.4 * down * across;
+}
+/** Point on the face including the nose (glasses rest on it). */
+export function facePoint(R, lon, lat, out = 0, v = new THREE.Vector3()) {
+  return headPoint(R, lon, lat, out + noseHeight(R, lon, lat), v);
+}
+/** The nose mesh, UV-mapped into the same equirectangular head texture. */
+export function noseGeometry(R) {
+  const NU = 14, NV = 18, lon0 = -NOSE.wTip, lon1 = NOSE.wTip, lat0 = NOSE.base, lat1 = NOSE.top;
+  const pos = [], uv = [], idx = [], v = new THREE.Vector3();
+  for (let j = 0; j <= NV; j++) {
+    for (let i = 0; i <= NU; i++) {
+      const lon = lon0 + (lon1 - lon0) * (i / NU), lat = lat0 + (lat1 - lat0) * (j / NV);
+      // Sunk a hair below the skin at its edge, so the seam hides inside the head.
+      headPoint(R, lon, lat, noseHeight(R, lon, lat) - 0.0015 * (R / 0.15), v);
+      pos.push(v.x, v.y, v.z);
+      uv.push(0.25 + lon / (Math.PI * 2), 0.5 + lat / Math.PI);
+    }
+  }
+  for (let j = 0; j < NV; j++) for (let i = 0; i < NU; i++) {
+    const a = j * (NU + 1) + i, b = a + 1, c = a + NU + 1, d = c + 1;
+    idx.push(a, b, c, b, d, c);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+
+/**
+ * Where hats sit: a band that is high on the forehead, above the ears at the sides and low
+ * at the back of the head (latitude in radians at each longitude). Every hat is built from it.
+ */
+export const HAT_LINE = { front: 0.4, back: 0.03 };
+export function hatLat(lon, front = HAT_LINE.front, back = HAT_LINE.back) {
+  const c = Math.cos(lon);
+  return (front + back) / 2 + ((front - back) / 2) * c;
 }
 
 const maskCache = new Map();
