@@ -770,7 +770,7 @@ export class Round {
     const lie = this.lie;
     const power = this.lastShot.power;
     const teed = lie === S.TEE && (club.group === 'driver' || club.group === 'woods');
-    this.fx.impact(pos, dir, lie, power, { driver: teed, desert: this.hole.theme?.id === 'desert' });
+    this.fx.impact(pos, dir, lie, power, { driver: teed, desert: this.hole.course?.theme === 'desert' });
     const turf = lie === S.FAIRWAY || lie === S.ROUGH || lie === S.TEE || lie === S.FRINGE;
     const ironish = club.group === 'irons' || club.group === 'wedges' || club.id === '4H';
     if (turf && ironish && power > 0.3) {
