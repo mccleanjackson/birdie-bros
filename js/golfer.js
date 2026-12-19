@@ -339,7 +339,7 @@ const SW = {
   // Clavicles [lead, trail]: the lead shoulder sits back and up, the trail one comes down and
   // forward, so the lead arm hangs nearly straight at address and through impact and the
   // trail arm softly bent (it was the other way round: a bent lead elbow, a stretched trail arm).
-  clav: [-0.25, 0.5],
+  clav: [-0.25, 0.5], clavPutt: [-0.3, 0.4],   // putting [lead, trail]: both elbows bent alike (~35-40 deg)
   // Hands ahead at impact: the swing centre moves this far toward the target at impact and
   // the arms / wrists are solved so the clubface still meets the ball (shaft leaning forward).
   press: { driver: 0.03, wood: 0.04, hybrid: 0.05, iron: 0.065, wedge: 0.07, putter: 0 },
@@ -1550,7 +1550,7 @@ const POSTURE = {
   hybrid: { handX: 0.012, tilt: 0.6, side: 0.1, handZ: 0.32, stance: 0.19, shift: -0.03, hipY: 0.856, hipZ: -0.1, toeZ: 0.15 },
   iron: { handX: 0.012, tilt: 0.62, side: 0.08, handZ: 0.315, stance: 0.18, shift: -0.015, hipY: 0.855, hipZ: -0.1, toeZ: 0.15 },
   wedge: { handX: 0.012, tilt: 0.64, side: 0.06, handZ: 0.31, stance: 0.165, shift: 0.0, hipY: 0.855, hipZ: -0.1, toeZ: 0.15 },
-  putter: { handX: 0.0, tilt: 0.7, side: 0.03, handZ: 0.365, stance: 0.155, shift: 0.0, hipY: 0.862, hipZ: -0.09, toeZ: 0.15 },
+  putter: { handX: 0.0, tilt: 0.7, side: 0.03, handZ: 0.3, stance: 0.155, shift: 0.0, hipY: 0.862, hipZ: -0.09, toeZ: 0.15 },
 };
 
 // ------------------------------------------------------------------ golfer
@@ -1764,14 +1764,17 @@ export function createGolfer() {
     const ps = posture;
     if (idle) return { turn: 0.1, hipTurn: 0.06, tilt: 0.05, side: -0.03, shiftX: 0, heel: 0, dy: 0, roll: 0, leadKnee: 0, trailKnee: 0 };
     if (putter) {
-      // Pendulum: the shoulders rock about the spine with the arms (the triangle stays
-      // intact), the hips and legs stay quiet.
-      return { turn: clamp(a * SW.puttRock, -0.6, 0.6), hipTurn: 0, tilt: ps.tilt, side: ps.side - a * 0.04, shiftX: 0, heel: 0, dy: 0, roll: 0, leadKnee: 0, trailKnee: 0 };
+      // Pendulum: the shoulders rock (lead shoulder down going back, up going through) about
+      // the axis that points from the chest at the ball, so the arms and hands move as one
+      // triangle; the hips and legs stay quiet. (Turning about the spine instead swung the
+      // shoulders in and out and the arms crossed over.)
+      return { turn: 0, rock: clamp(a * SW.puttRock, -0.6, 0.6), hipTurn: 0, tilt: ps.tilt, side: ps.side, shiftX: 0, heel: 0, dy: 0, roll: 0, leadKnee: 0, trailKnee: 0 };
     }
     if (ph === 'back' && a < 0) topA = Math.max(0.3, -a);
     return bodyAt(a, ph, posture);
   }
 
+  const _qRock = new THREE.Quaternion(), _axRock = V();
   /** Pelvis, spine, chest, neck: an FK chain, the twist shared out along the spine. */
   function solveTorso(P) {
     const { pP, qP, pS1, qS1, pS2, qS2, pC, qC } = st;
@@ -1786,6 +1789,15 @@ export function createGolfer() {
     pS1.copy(OFF.s1).applyQuaternion(qP).add(pP);
     pS2.copy(OFF.s2).applyQuaternion(qS1).add(pS1);
     pC.copy(OFF.c).applyQuaternion(qS2).add(pS2);
+    if (P.rock) {
+      // Putting stroke: the chest turns about the putter's own pivot and axis (the swing
+      // plane's normal through the shoulder centre), so shoulders, arms, hands and putter
+      // move as one piece and the arms keep their shape through the stroke.
+      _qRock.setFromAxisAngle(_axRock.set(0, 0, 1).applyQuaternion(addr.Q), P.rock);
+      qC.premultiply(_qRock);
+      pC.sub(addr.P).applyQuaternion(_qRock).add(addr.P);
+      qS2.slerpQuaternions(qS1, qC, 0.5);
+    }
     st.pN.copy(OFF.n).applyQuaternion(qC).add(pC);
   }
   /** Shoulder joint before the clavicle reaches (for the swing pivot and IK start). */
@@ -1912,9 +1924,10 @@ export function createGolfer() {
   const E = V(), Sh = V(), clavP = V(), pole = V(), dir = V(), Xh = V(), Kn = V(), hipJ = V(), look = V();
   const qClav = Q(), qU = Q(), qF = Q(), qT = Q(), qD = Q();
   // bend: how hard the elbow is aimed so the forearm runs into the hand (no hooked wrist);
-  // stronger for putting (forearms in line with the shaft) and at address, easing back to
-  // `bend` as a full swing gets going (more there flips the elbow in the follow-through).
-  const WP = { def: 0.3, bend: 0.5, bendAddr: 0.8, bendPutt: 1.0, roll: 0.2 };
+  // stronger at address, easing back to `bend` as a full swing gets going (more there flips
+  // the elbow in the follow-through). Putting aims the elbows out and back toward the hips
+  // (puttOut / puttBack) so the arms hang in a Y from the shoulders, not crossed in front.
+  const WP = { def: 0.3, bend: 0.5, bendAddr: 0.8, bendPutt: 0.3, roll: 0.2, puttOut: 1.0, puttBack: 0.7 };
   const NEUTRAL = [V(0.25, -1, 0.3).normalize(), V(-0.25, -1, 0.3).normalize()];
 
   const _m = V(), _c0 = V(), _c1 = V(), _u = V(), _t = V();
@@ -2074,14 +2087,14 @@ export function createGolfer() {
       shoulderBase(s, Sh);
       _v1.subVectors(handP[s], Sh).normalize().applyQuaternion(qCinv);
       qD.setFromUnitVectors(NEUTRAL[s], _v1);
-      qClav.slerpQuaternions(IDQ, qD, idle ? 0.08 : Array.isArray(SW.clav) ? SW.clav[s] : SW.clav).premultiply(st.qC);
+      qClav.slerpQuaternions(IDQ, qD, idle ? 0.08 : putter ? SW.clavPutt[s] : SW.clav[s]).premultiply(st.qC);
       Sh.copy(OFF.sh[s]).applyQuaternion(qClav).add(clavP);
       // Elbow direction: mostly what the hand's roll asks for (so the forearm doesn't
       // corkscrew), blended with "elbows down toward the hips".
       dir.subVectors(handP[s], Sh).normalize();
       if (idle) pole.set(sx * 1, -0.25, s === 0 ? -0.6 : 0.1);
       else {
-        pole.set(sx * 0.15, -1, -0.35);
+        pole.set(sx * (putter ? WP.puttOut : 0.15), -1, putter ? -WP.puttBack : -0.35);
         // Trail elbow tucks behind going back; lead elbow folds down into the finish.
         if (s === 1) pole.lerp(_v3.set(-0.3, -1, -0.6), smoothstep(0.7, 1.3, -a));
         else pole.lerp(_v3.set(0.3, -1, -0.5), smoothstep(0.7, 1.3, a));
