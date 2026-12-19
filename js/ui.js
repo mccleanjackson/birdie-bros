@@ -107,9 +107,11 @@ export function createUI(app) {
       </div>
       <div class="card">
         <h3>Players on this phone</h3>
-        <p>Pass the phone between turns.</p>
+        <p>Pass the phone between turns.${st.count > 1 ? ' Tap Look to dress each golfer: everything in the Pro Shop and Locker is free in multiplayer.' : ''}</p>
         <div class="seg mt">${[1, 2, 3, 4].map((n) => `<button data-count="${n}" class="${st.count === n ? 'on' : ''}">${n}</button>`).join('')}</div>
-        ${Array.from({ length: st.count }, (_, i) => `<label class="lbl">Player ${i + 1}</label><input type="text" maxlength="14" data-name="${i}" value="${esc(st.names[i] || `Player ${i + 1}`)}">`).join('')}
+        ${Array.from({ length: st.count }, (_, i) => `<label class="lbl">Player ${i + 1}</label>${st.count > 1
+          ? `<div class="name-row"><input type="text" maxlength="14" data-name="${i}" value="${esc(st.names[i] || `Player ${i + 1}`)}"><button class="btn small white look-btn" data-look="${i}"><span class="ico">👕</span> Look</button></div>`
+          : `<input type="text" maxlength="14" data-name="${i}" value="${esc(st.names[i] || `Player ${i + 1}`)}">`}`).join('')}
       </div>
       <div class="card">
         <h3>Round code</h3>
@@ -122,6 +124,7 @@ export function createUI(app) {
     on(el, '[data-course]', (n) => { st.course = n.dataset.course; showSetup(); });
     on(el, '[data-count]', (n) => { readInputs(); st.count = +n.dataset.count; showSetup(); });
     on(el, '[data-wx]', (n) => { readInputs(); st.weather = n.dataset.wx; showSetup(); });
+    on(el, '[data-look]', (n) => { readInputs(); showLocker('shirt', { i: +n.dataset.look, name: st.names[+n.dataset.look] }); });
     function readInputs() {
       el.querySelectorAll('[data-name]').forEach((i) => { st.names[+i.dataset.name] = i.value.trim() || `Player ${+i.dataset.name + 1}`; });
       st.code = (el.querySelector('[data-code]').value.trim() || todayCode()).toUpperCase();
@@ -133,7 +136,8 @@ export function createUI(app) {
       app.persist();
       app.startRound({
         mode: 'quick', courseId: st.course, code: st.code, weather: st.weather,
-        players: st.names.slice(0, st.count).map((name) => ({ name })),
+        // Multiplayer: each golfer plays in their own look (see mpLook).
+        players: st.names.slice(0, st.count).map((name, i) => ({ name, look: st.count > 1 ? { ...mpLook(i) } : null })),
       });
     });
   }
@@ -280,11 +284,36 @@ export function createUI(app) {
   };
 
   function lockerSwatch(tab, it) {
+    if (tab === 'trail') return it.colors ? `<div class="sw" style="background:linear-gradient(135deg, ${it.colors.map(hex).join(', ')})"></div>` : '<div class="sw icon">🚫</div>';
     if (ICONS[tab]) return `<div class="sw icon">${ICONS[tab][it.id] || '✨'}</div>`;
     if (tab === 'shoes') return `<div class="sw" style="background:linear-gradient(135deg, ${hex(it.color)} 55%, ${hex(it.color2)} 55%)"></div>`;
     if (tab === 'shirt' || tab === 'pants') return `<div class="sw" style="background:${patternSwatch(it)}"></div>`;
     return `<div class="sw" style="background:${hex(it.color)}"></div>`;
   }
+
+  // ------------------------------------------------------------ multiplayer looks
+  // Pass-and-play only: every golfer on the phone gets their own look, with everything in the
+  // Pro Shop and Locker free to wear. Kept apart from Player 1's own outfit and purchases, and
+  // remembered for next time (settings.mpLooks, one per player slot).
+  const MP_PRESETS = [null,
+    { shirt: 'red', pants: 'navy', hat: 'visor', hatColor: 'white', skin: 2, shoes: 'black', glasses: 'shades', beard: 'stubble', hairColor: 'black', ball: 'yellow', trail: 'fire', costume: 'none' },
+    { shirt: 'navy', pants: 'white', hat: 'bucket', hatColor: 'red', skin: 1, shoes: 'white', glasses: 'none', beard: 'mustache', hairColor: 'blonde', ball: 'pink', trail: 'ice', costume: 'none' },
+    { shirt: 'white', pants: 'khaki', hat: 'flat', hatColor: 'navy', skin: 3, shoes: 'loafer', glasses: 'specs', beard: 'none', hairColor: 'brown', ball: 'orange', trail: 'white', costume: 'none' },
+  ];
+  function mpLook(i) {
+    const s = save();
+    const L = (s.settings.mpLooks ||= []);
+    if (!L[i]) L[i] = { ...s.eq, ...(MP_PRESETS[i] || {}) };
+    return L[i];
+  }
+  // The Locker in multiplayer mode: { i: player slot, name } while dressing a player, else null.
+  let mp = null;
+  const curEq = () => (mp ? mpLook(mp.i) : save().eq);
+  const MP_TABS = {
+    ball: { list: BALLS, owned: 'balls', eq: 'ball', label: 'Ball' },
+    trail: { list: TRAILS, owned: 'trails', eq: 'trail', label: 'Trail' },
+  };
+  const tabsNow = () => (mp ? { ...LOCKER_TABS, ...MP_TABS } : LOCKER_TABS);
 
   // Locker: tap anything to try it on. Owned items are worn straight away; others show a Buy
   // bar so you can see the look first. Drag the golfer to turn them round. The screen is built
@@ -297,9 +326,8 @@ export function createUI(app) {
 
   /** What the golfer should wear right now: the saved outfit plus whatever is being tried. */
   function lockerLook() {
-    const s = save();
-    const eq = { ...s.eq };
-    if (tryOn) eq[LOCKER_TABS[tryOn.tab].eq] = tryOn.id;
+    const eq = { ...curEq() };
+    if (tryOn) eq[tabsNow()[tryOn.tab].eq] = tryOn.id;
     // Clothes are hidden under a costume, so browsing them shows the golfer without it.
     if (CLOTHES.has(lockerTab)) eq.costume = 'none';
     // Hat colours need a hat to show on.
@@ -307,30 +335,32 @@ export function createUI(app) {
     return eq;
   }
   function lockerNote() {
-    const s = save();
-    if (CLOTHES.has(lockerTab) && s.eq.costume && s.eq.costume !== 'none') return 'You’re in a costume. Picking clothes here takes it off.';
-    if (lockerTab === 'hatColor' && (!s.eq.hat || s.eq.hat === 'none')) return 'Shown on a cap. Pick a hat in Hats to wear the colour.';
-    return '';
+    const eq = curEq();
+    const notes = [];
+    if (mp) notes.push('Multiplayer look: everything is free. Your own Locker outfit is not changed.');
+    if (CLOTHES.has(lockerTab) && eq.costume && eq.costume !== 'none') notes.push('In a costume: picking clothes here takes it off.');
+    if (lockerTab === 'hatColor' && (!eq.hat || eq.hat === 'none')) notes.push('Shown on a cap. Pick a hat in Hats to wear the colour.');
+    return notes.join(' ');
   }
   function lockerItems() {
-    const s = save(), tab = lockerTab, d = LOCKER_TABS[tab];
+    const s = save(), tab = lockerTab, d = tabsNow()[tab], eq = curEq();
     if (tab === 'skin') {
-      return SKINS.map((c, i) => `<div class="item ${s.eq.skin === i ? 'on' : ''}" data-skin="${i}"><div class="sw" style="background:${hex(c)}"></div><div class="nm">Tone ${i + 1}</div><div class="pr">${s.eq.skin === i ? '<span class="pill">On</span>' : '<span class="pill blue">Owned</span>'}</div></div>`).join('');
+      return SKINS.map((c, i) => `<div class="item ${eq.skin === i ? 'on' : ''}" data-skin="${i}"><div class="sw" style="background:${hex(c)}"></div><div class="nm">Tone ${i + 1}</div><div class="pr">${eq.skin === i ? '<span class="pill">On</span>' : `<span class="pill blue">${mp ? 'Free' : 'Owned'}</span>`}</div></div>`).join('');
     }
     const owned = s.owned[d.owned] || (s.owned[d.owned] = []);
     return d.list.map((it) => {
-      const have = !it.price || owned.includes(it.id);
-      const sel = (s.eq[d.eq] || 'none') === it.id;
+      const have = mp || !it.price || owned.includes(it.id);
+      const sel = (eq[d.eq] || 'none') === it.id;
       const trying = tryOn?.id === it.id && tryOn.tab === tab;
       const name = it.name || it.id[0].toUpperCase() + it.id.slice(1);
       return `<div class="item ${sel ? 'on' : ''} ${trying ? 'trying' : ''}" data-it="${it.id}">${lockerSwatch(tab, it)}<div class="nm">${esc(name)}</div>
         ${it.brand ? `<div class="brand">${esc(it.brand)}</div>` : ''}
-        <div class="pr">${sel ? '<span class="pill">On</span>' : have ? '<span class="pill blue">Owned</span>' : `<span class="coin sm"></span> ${it.price.toLocaleString()}`}</div></div>`;
+        <div class="pr">${sel ? '<span class="pill">On</span>' : have ? `<span class="pill blue">${mp && it.price ? 'Free' : 'Owned'}</span>` : `<span class="coin sm"></span> ${it.price.toLocaleString()}`}</div></div>`;
     }).join('');
   }
   function lockerBuyBar() {
     const s = save();
-    const it = tryOn ? LOCKER_TABS[tryOn.tab].list.find((x) => x.id === tryOn.id) : null;
+    const it = tryOn ? tabsNow()[tryOn.tab].list.find((x) => x.id === tryOn.id) : null;
     if (!it) return '';
     return `<div class="bb-info"><b>${esc(it.name || it.id)}</b><span>Trying on · you have <span class="coin sm"></span> ${s.coins.toLocaleString()}</span></div>
       <button class="btn white sm" data-cancel>Take off</button>
@@ -353,16 +383,18 @@ export function createUI(app) {
     app.lockerFocus = LOCKER_FOCUS[lockerTab] || 'body';
     app.previewOutfit(lockerLook());
   }
-  function showLocker(tab) {
+  /** The Locker; with `forPlayer` ({ i, name }) it dresses that multiplayer golfer instead. */
+  function showLocker(tab, forPlayer = null) {
     app.setMenuView('locker');
+    mp = forPlayer;
     lockerTab = tab;
     tryOn = null;
     const s = save();
     const el = render(`
-      ${top('Locker')}
+      ${top(mp ? `${esc(mp.name)}’s look` : 'Locker')}
       <div class="spin-area" data-spin><span>⟲ drag to turn ⟳</span></div>
       <div class="card locker" style="padding:12px">
-        <div class="locker-tabs">${Object.entries(LOCKER_TABS).map(([k, v]) => `<button data-tab="${k}">${v.label}</button>`).join('')}</div>
+        <div class="locker-tabs">${Object.entries(tabsNow()).map(([k, v]) => `<button data-tab="${k}">${v.label}</button>`).join('')}</div>
         <p class="locker-note" hidden></p>
         <div class="items" style="grid-template-columns:repeat(3,1fr)"></div>
       </div>
@@ -370,7 +402,8 @@ export function createUI(app) {
     `);
     paintLocker(el, true);
     el.querySelector('[data-back]').addEventListener('click', () => {
-      sfx.click(); tryOn = null; app.lockerFocus = 'body'; app.refreshOutfit(); app.lockerYaw = 0; showMenu();
+      sfx.click(); tryOn = null; app.lockerFocus = 'body'; app.refreshOutfit(); app.lockerYaw = 0;
+      if (mp) { mp = null; showSetup(); } else showMenu();
     });
     // One delegated listener: items are re-painted in place, never re-bound.
     el.addEventListener('click', (e) => {
@@ -382,20 +415,20 @@ export function createUI(app) {
         lockerTab = t.dataset.tab; tryOn = null;
         return paintLocker(el, true);
       }
-      const takeOffCostume = () => { if (CLOTHES.has(lockerTab)) s.eq.costume = 'none'; };
+      const takeOffCostume = () => { if (CLOTHES.has(lockerTab)) curEq().costume = 'none'; };
       if (t.dataset.skin != null) {
-        s.eq.skin = +t.dataset.skin; app.persist();
+        curEq().skin = +t.dataset.skin; app.persist();
         return paintLocker(el);
       }
       if (t.dataset.it) {
-        const d = LOCKER_TABS[lockerTab], id = t.dataset.it;
+        const d = tabsNow()[lockerTab], id = t.dataset.it;
         const it = d.list.find((x) => x.id === id);
         const owned = s.owned[d.owned] || (s.owned[d.owned] = []);
-        if (it.price && !owned.includes(id)) {
+        if (!mp && it.price && !owned.includes(id)) {
           tryOn = tryOn?.id === id ? null : { tab: lockerTab, id };   // tap again to take it off
         } else {
           tryOn = null;
-          s.eq[d.eq] = id;
+          curEq()[d.eq] = id;
           takeOffCostume();
           app.persist();
         }
@@ -465,6 +498,7 @@ export function createUI(app) {
         <li><b>Swing:</b> tap SWING to start, tap again to set <b>power</b> (the ⛳ mark is the pin distance), then tap a third time as the marker comes back across the <b>green line</b> for accuracy.</li>
         <li><b>Mishits:</b> tapping early slices the ball right; late hooks it left. Overswinging past 100% adds distance but is risky.</li>
         <li><b>Putting:</b> two taps: start, then power. Every cup is cut on a slope, so aim off the hole to play the break. The line of dots shows the first part of it, little white dots drift downhill, and the colours show how steep it is: blue is flat, yellow is a good lean, red is steep. Tap Slope to hide or show the colours and grid.</li>
+        <li><b>Playing together:</b> pick 2–4 players in Quick Round and tap Look next to each name. Everything in the Pro Shop and Locker is free to wear in multiplayer, and each golfer keeps their outfit, ball and trail for next time.</li>
         <li><b>Wind</b> is shown top right; the arrow points the way it blows relative to your view. The flag waves with it too.</li>
         <li><b>Lies:</b> rough and sand cost distance and accuracy. Water is a 1-stroke penalty with a drop; out of bounds means replay with a penalty.</li>
         <li><b>Coins:</b> earn coins for birdies, tournament finishes and match wins. Spend them on club upgrades, balls, trails and gear.</li>

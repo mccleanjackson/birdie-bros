@@ -54,10 +54,17 @@ export class Round {
     // Wet ground: less roll everywhere, slower greens.
     this.rollMul = this.weather.rain ? 1.35 : 1;
     this.pars = this.course.holes.map((h) => h.par);
-    this.players = config.players.map((p, i) => ({
-      name: p.name, idx: i, scores: [], strokes: 0, holed: false, pos: null, prev: null,
-      color: i === 0 ? (BALLS.find((b) => b.id === ctx.save.eq.ball) || BALLS[0]).color : PLAYER_BALL_COLORS[i],
-    }));
+    // Multiplayer on one phone: each player may bring their own look (outfit, ball, trail).
+    this.players = config.players.map((p, i) => {
+      const ballId = p.look?.ball || (i === 0 ? ctx.save.eq.ball : null);
+      const ball = BALLS.find((b) => b.id === ballId);
+      return {
+        name: p.name, idx: i, scores: [], strokes: 0, holed: false, pos: null, prev: null,
+        look: p.look || null, ball: ball?.id || null,
+        trail: p.look ? p.look.trail : i === 0 ? ctx.save.eq.trail : 'none',
+        color: ball ? ball.color : PLAYER_BALL_COLORS[i] || 0xffffff,
+      };
+    });
     this.field = config.field || null;   // tournament CPU players
     this.rival = config.rival || null;   // match play CPU
     this.holeIdx = 0;
@@ -65,14 +72,13 @@ export class Round {
     ctx.scene.add(this.root);
 
     this.golfer = createGolfer();
-    this.golfer.setOutfit(ctx.save.eq);
+    this.golfer.setOutfit(this.players[0].look || ctx.save.eq);
+    this._outfitOf = this.players[0];
     this.root.add(this.golfer.root);
 
     const b = buildBall();
     this.ballMesh = b.ball; this.ballShadow = b.shadow;
     this.ballMesh.material.color.setHex(this.players[0].color);
-    const ballDef = BALLS.find((x) => x.id === ctx.save.eq.ball);
-    if (ballDef?.metal) this.ballMesh.material.emissive.setHex(0x664400);
     this.root.add(this.ballMesh, this.ballShadow);
     // A copy of the ball drawn only inside the cup opening (stencil), so the part of the ball
     // below the green's surface shows as it drops into the hole.
@@ -83,6 +89,7 @@ export class Round {
     this.cupBall.renderOrder = 7;
     this.cupBall.visible = false;
     this.root.add(this.cupBall);
+    this.applyBallLook(this.players[0]);
     this.otherBalls = this.players.map((p) => {
       const m = new THREE.Mesh(new THREE.SphereGeometry(1, 12, 10), new THREE.MeshLambertMaterial({ color: p.color, emissive: 0x222222 }));
       m.visible = false;
@@ -99,8 +106,7 @@ export class Round {
     });
 
     this.trail = buildTrail();
-    const tr = TRAILS.find((t) => t.id === ctx.save.eq.trail);
-    this.trail.setColors(tr?.colors || null);
+    this.trail.setColors(TRAILS.find((t) => t.id === this.players[0].trail)?.colors || null);
     this.root.add(this.trail.mesh);
 
     this.ring = buildTargetRing();
@@ -217,7 +223,13 @@ export class Round {
     const h = this.hole;
     this.lie = h.surface(p.pos.x, p.pos.z);
     p.pos.y = h.height(p.pos.x, p.pos.z);
-    this.ballMesh.material.color.setHex(p.color);
+    this.applyBallLook(p);
+    // Pass-and-play looks: dress the golfer and set the trail for whoever is up.
+    if (p.look && this._outfitOf !== p) {
+      this._outfitOf = p;
+      this.golfer.setOutfit(p.look);
+      this.trail.setColors(TRAILS.find((t) => t.id === p.trail)?.colors || null);
+    }
     this.ballMesh.visible = true; this.ballShadow.visible = true;
     this.cupBall.visible = false;
     // The flagstick stays in (it marks the hole); a caddie lifts it out as a putt drops.
@@ -300,7 +312,13 @@ export class Round {
 
   // ---------------------------------------------------------------- clubs & shots
   clubLevel(i) { return this.ctx.save.upgrades[CLUBS[i].group] || 0; }
-  ballPerk() { return BALLS.find((b) => b.id === this.ctx.save.eq.ball)?.perk || {}; }
+  ballPerk() { return BALLS.find((b) => b.id === this.cur?.ball)?.perk || {}; }
+  /** Ball colour (and the gold ball's glow) for a player. */
+  applyBallLook(p) {
+    this.ballMesh.material.color.setHex(p.color);
+    this.ballMesh.material.emissive.setHex(BALLS.find((b) => b.id === p.ball)?.metal ? 0x664400 : 0x1a1a1a);
+    this.cupBall.material.color.setHex(p.color);
+  }
   isMain() { return this.cur?.idx === 0; }
 
   /** Effective max carry for a club from the current lie (yards). */
@@ -309,7 +327,7 @@ export class Round {
     if (c.id === 'PT') return 0;
     const main = this.isMain();
     let m = 1 + (main ? this.clubLevel(i) * 0.025 : 0);
-    if (main) m *= this.ballPerk().dist || 1;
+    m *= this.ballPerk().dist || 1;
     let lieMul = SURFACES[this.lie]?.dist ?? 1;
     if (this.lie === S.SAND && c.group === 'wedges') lieMul = c.id === 'SW' || c.id === 'LW' ? 0.95 : 0.88;
     if (c.id === 'DR' && this.lie !== S.TEE) lieMul *= 0.9;
@@ -439,7 +457,7 @@ export class Round {
 
   sweetSpot() {
     const lvl = this.isMain() ? this.clubLevel(this.clubIdx) : 0;
-    const acc = this.isMain() ? (this.ballPerk().acc || 1) : 1;
+    const acc = this.ballPerk().acc || 1;
     return 0.05 * (1 + lvl * 0.12) * acc / Math.sqrt(SURFACES[this.lie]?.err || 1);
   }
 
@@ -730,7 +748,7 @@ export class Round {
       const yaw = this.aimYaw + info.yawOff - e * 2.5 * DEG; // e > 0 pushes right
       let check = sp.check;
       if (this.isMain() && club.group === 'wedges') check *= 1 - this.clubLevel(this.clubIdx) * 0.04;
-      if (this.isMain() && this.ballPerk().bite) check *= this.ballPerk().bite;
+      if (this.ballPerk().bite) check *= this.ballPerk().bite;
       if (this.lie === S.ROUGH || this.lie === S.DEEP) check = Math.min(1, check * 1.6); // flyers from the rough
       sim = this.simulate(start, (b) => launch(b, {
         yaw, launchDeg: sp.launchDeg, speed, lift: sp.lift, side: sp.side + e * 0.0011 * club.curve, check,

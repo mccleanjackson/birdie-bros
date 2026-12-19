@@ -456,3 +456,8 @@ label.lbl { display: block; font-size: 13px; font-weight: 800; color: #4b6b58; m
 .shop-outfit div { flex: 1; }
 .shop-outfit p { margin: 2px 0 0; font-size: 12px; }
 .shop-outfit .chev { font-size: 26px; color: #8a9a90; }
+
+/* Quick Round: a player's name with their Look button (multiplayer). */
+.name-row { display: flex; gap: 8px; align-items: center; }
+.name-row input { flex: 1; min-width: 0; }
+.name-row .look-btn { width: auto; padding: 0 14px; margin: 0; white-space: nowrap; }
