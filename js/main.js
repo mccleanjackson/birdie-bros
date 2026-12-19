@@ -262,6 +262,7 @@ $('clubNext').addEventListener('click', () => app.round?.changeClub(1));
 $('btnView').addEventListener('click', () => app.round?.toggleView());
 $('btnGreen').addEventListener('click', () => app.round?.toggleGreenView());
 $('btnLow').addEventListener('click', () => app.round?.toggleLowView());
+$('btnSlope').addEventListener('click', () => app.round?.toggleSlope());
 $('btnShape').addEventListener('click', () => app.round?.toggleShapePicker());
 $('btnBag').addEventListener('click', () => app.round?.openBag());
 $('btnPause').addEventListener('click', () => { sfx.click(); if (app.round && app.round.phase !== 'holeEnd' && app.round.phase !== 'done') ui.showPause(); });

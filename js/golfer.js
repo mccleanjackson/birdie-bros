@@ -335,7 +335,11 @@ const SW = {
   top: { turn: -1.66, hip: -0.74, tilt: 0.02, side: 0.05, shift: -0.02, dy: -0.004, knee: 0.55, roll: -0.03 },
   imp: { turn: 0.25, hip: 0.68, tilt: 0, side: 0.1, shift: 0.055, dy: 0.004, knee: -0.05, roll: 0.06, heel: 0.12 },
   fin: { turn: 1.75, hip: 1.5, tilt: 0.1, side: 0.02, shift: 0.1, dy: 0.014, knee: -0.25, roll: 0.02, upFrom: 0.9, upTo: 2.3, turnTo: 2.4, hipTo: 2.0, turnPow: 2.5 },
-  hipLead: 0.72, shLag: 1.6, squat: 0.022, extW: 1, extR: [1.04, 1.03], extEnd: [1.2, 2.0], clav: 0.2,
+  hipLead: 0.72, shLag: 1.6, squat: 0.022, extW: 1, extR: [1.04, 1.03], extEnd: [1.2, 2.0],
+  // Clavicles [lead, trail]: the lead shoulder sits back and up, the trail one comes down and
+  // forward, so the lead arm hangs nearly straight at address and through impact and the
+  // trail arm softly bent (it was the other way round: a bent lead elbow, a stretched trail arm).
+  clav: [-0.25, 0.5],
   // Hands ahead at impact: the swing centre moves this far toward the target at impact and
   // the arms / wrists are solved so the clubface still meets the ball (shaft leaning forward).
   press: { driver: 0.03, wood: 0.04, hybrid: 0.05, iron: 0.065, wedge: 0.07, putter: 0 },
@@ -518,17 +522,23 @@ const TORSO = [
   [1.52, -0.002, 0.044, 0.044, 0.044, 2.0],   // 12 inside the head
 ];
 // Arm rings along the arm from the shoulder joint: distance, radius (up / forward),
-// long-sleeve radius, bone weights.
+// long-sleeve radius, bone weights. Shaped like a real arm (a fuller upper arm, a narrower
+// elbow, the forearm muscle just below it tapering to a slim wrist), and each joint bends in a
+// short span: the rings either side of the elbow and wrist follow one bone only, so the arm
+// folds at the joint instead of curving along its whole length like a hose.
 const ARM = [
   [0.03, 0.056, 0.054, 0, 0, { uarm: 0.65, clav: 0.2, chest: 0.15 }],
   [0.13, 0.050, 0.050, 0.047, 0.047, { uarm: 1 }],       // sleeve hem
-  [0.137, 0.041, 0.042, 0.046, 0.046, { uarm: 1 }],      // hem turns in to the arm
-  [0.215, 0.041, 0.043, 0.045, 0.047, { uarm: 0.95, farm: 0.05 }],
-  [0.285, 0.036, 0.037, 0.040, 0.041, { uarm: 0.5, farm: 0.5 }],   // elbow
-  [0.338, 0.039, 0.040, 0.043, 0.044, { farm: 0.9, uarm: 0.1 }],
-  [0.43, 0.032, 0.033, 0.036, 0.037, { farm: 0.45, twist: 0.55 }],
-  [0.525, 0.020, 0.028, 0.024, 0.031, { twist: 0.4, hand: 0.6 }],   // wrist
-  [0.56, 0.014, 0.022, 0.015, 0.023, { hand: 1 }],                 // inside the hand
+  [0.137, 0.044, 0.046, 0.046, 0.046, { uarm: 1 }],      // hem turns in to the arm
+  [0.195, 0.044, 0.047, 0.045, 0.047, { uarm: 1 }],      // biceps
+  [0.255, 0.038, 0.040, 0.041, 0.043, { uarm: 1 }],      // above the elbow
+  [0.285, 0.036, 0.038, 0.040, 0.041, { uarm: 0.5, farm: 0.5 }],   // elbow
+  [0.312, 0.040, 0.042, 0.042, 0.044, { farm: 1 }],      // forearm muscle
+  [0.37, 0.038, 0.039, 0.040, 0.041, { farm: 0.85, twist: 0.15 }],
+  [0.45, 0.030, 0.033, 0.034, 0.036, { farm: 0.3, twist: 0.7 }],
+  [0.508, 0.023, 0.029, 0.026, 0.032, { twist: 1 }],     // above the wrist
+  [0.533, 0.021, 0.027, 0.024, 0.030, { twist: 0.5, hand: 0.5 }],   // wrist
+  [0.56, 0.015, 0.022, 0.015, 0.023, { hand: 1 }],                  // inside the hand
 ];
 // Leg rings: y, centre x, centre z, radius (out / forward), trousers radius (+ y), weights.
 const LEG = [
@@ -1540,7 +1550,7 @@ const POSTURE = {
   hybrid: { handX: 0.012, tilt: 0.6, side: 0.1, handZ: 0.32, stance: 0.19, shift: -0.03, hipY: 0.856, hipZ: -0.1, toeZ: 0.15 },
   iron: { handX: 0.012, tilt: 0.62, side: 0.08, handZ: 0.315, stance: 0.18, shift: -0.015, hipY: 0.855, hipZ: -0.1, toeZ: 0.15 },
   wedge: { handX: 0.012, tilt: 0.64, side: 0.06, handZ: 0.31, stance: 0.165, shift: 0.0, hipY: 0.855, hipZ: -0.1, toeZ: 0.15 },
-  putter: { handX: 0.0, tilt: 0.7, side: 0.03, handZ: 0.29, stance: 0.155, shift: 0.0, hipY: 0.862, hipZ: -0.09, toeZ: 0.15 },
+  putter: { handX: 0.0, tilt: 0.7, side: 0.03, handZ: 0.365, stance: 0.155, shift: 0.0, hipY: 0.862, hipZ: -0.09, toeZ: 0.15 },
 };
 
 // ------------------------------------------------------------------ golfer
@@ -1901,7 +1911,10 @@ export function createGolfer() {
   const footP = [V(), V()], footQ = [Q(), Q()], toeP = V();
   const E = V(), Sh = V(), clavP = V(), pole = V(), dir = V(), Xh = V(), Kn = V(), hipJ = V(), look = V();
   const qClav = Q(), qU = Q(), qF = Q(), qT = Q(), qD = Q();
-  const WP = { def: 0.3, bend: 0.5, roll: 0.2 };
+  // bend: how hard the elbow is aimed so the forearm runs into the hand (no hooked wrist);
+  // stronger for putting (forearms in line with the shaft) and at address, easing back to
+  // `bend` as a full swing gets going (more there flips the elbow in the follow-through).
+  const WP = { def: 0.3, bend: 0.5, bendAddr: 0.8, bendPutt: 1.0, roll: 0.2 };
   const NEUTRAL = [V(0.25, -1, 0.3).normalize(), V(-0.25, -1, 0.3).normalize()];
 
   const _m = V(), _c0 = V(), _c1 = V(), _u = V(), _t = V();
@@ -2061,7 +2074,7 @@ export function createGolfer() {
       shoulderBase(s, Sh);
       _v1.subVectors(handP[s], Sh).normalize().applyQuaternion(qCinv);
       qD.setFromUnitVectors(NEUTRAL[s], _v1);
-      qClav.slerpQuaternions(IDQ, qD, idle ? 0.08 : SW.clav).premultiply(st.qC);
+      qClav.slerpQuaternions(IDQ, qD, idle ? 0.08 : Array.isArray(SW.clav) ? SW.clav[s] : SW.clav).premultiply(st.qC);
       Sh.copy(OFF.sh[s]).applyQuaternion(qClav).add(clavP);
       // Elbow direction: mostly what the hand's roll asks for (so the forearm doesn't
       // corkscrew), blended with "elbows down toward the hips".
@@ -2077,7 +2090,7 @@ export function createGolfer() {
       // Where the elbow would sit if the forearm ran straight into the hand.
       _v2.set(0, -FOREARM, 0).applyQuaternion(handQ[s]).add(handP[s]).sub(Sh);
       _v2.addScaledVector(dir, -_v2.dot(dir));
-      pole.addScaledVector(_v2, WP.bend / FOREARM);   // fades out (no flip) as the offset vanishes
+      pole.addScaledVector(_v2, (putter ? WP.bendPutt : lerp(WP.bendAddr, WP.bend, smoothstep(0.15, 0.9, Math.abs(a)))) / FOREARM);   // fades out (no flip) as the offset vanishes
       // The elbow plane the hand's roll asks for (so the forearm doesn't corkscrew).
       qF.copy(handQ[s]).multiply(REL0_INV[s]);
       _v2.set(1, 0, 0).applyQuaternion(qF).cross(dir);

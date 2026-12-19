@@ -9,6 +9,7 @@ import { createGolfer } from './golfer.js';
 import { cpuHoleScore } from './cpu.js';
 import { createFx } from './fx.js';
 import { sfx } from './audio.js';
+import { writeSave } from './save.js';
 import { clamp, lerp, smoothstep, ft, scoreName, toPar } from './util.js';
 
 const SIM_HZ = 120;
@@ -131,6 +132,8 @@ export class Round {
     this.aerial = false;
     this.shapeCache = new Map();
     this.swingMode = ctx.save.settings.swingMode || 'pull';
+    // The slope read on the green (colours, grid, downhill streaks): on unless switched off.
+    this.slopeOn = ctx.save.settings.slopeMap !== false;
     document.body.classList.toggle('tap-mode', this.swingMode === 'tap');
     this._axis = new THREE.Vector3();
     this._q = new THREE.Quaternion();
@@ -1047,10 +1050,10 @@ export class Round {
     this.setBallVisual({ ...p.pos });
     const dir = { x: Math.sin(this.aimYaw), z: Math.cos(this.aimYaw) };
     if (putt) {
-      this.slope.mesh.visible = h.surface(p.pos.x, p.pos.z) === S.GREEN || this.distToPin(p.pos) < 25 || this.greenView;
+      this.slope.mesh.visible = this.slopeOn && (h.surface(p.pos.x, p.pos.z) === S.GREEN || this.distToPin(p.pos) < 25 || this.greenView);
       this.updatePuttPreview(dir);
     } else {
-      this.slope.mesh.visible = this.greenView;
+      this.slope.mesh.visible = this.slopeOn && this.greenView;
       this.dots.visible = false;
       this.ring.visible = false;
       this.marker.visible = false;
@@ -1139,6 +1142,17 @@ export class Round {
     $('aimHint').textContent = this.lowView ? 'Drag to aim · tap Look to putt' : 'Drag to aim';
   }
 
+  /** Slope button: show or hide the read on the green (remembered on this phone). */
+  toggleSlope() {
+    if (this.phase !== 'aim') return;
+    this.slopeOn = !this.slopeOn;
+    this.ctx.save.settings.slopeMap = this.slopeOn;
+    writeSave(this.ctx.save);
+    sfx.click();
+    this.refreshAim();
+    this.toast?.(this.slopeOn ? 'Slope on' : 'Slope off');
+  }
+
   toggleGreenView() {
     if (this.phase !== 'aim') return;
     this.greenView = !this.greenView;
@@ -1160,6 +1174,8 @@ export class Round {
     if (!putt) this.lowView = false;
     $('btnLow').style.display = putt ? '' : 'none';
     $('btnLow').classList.toggle('on', !!this.lowView);
+    $('btnSlope').style.display = putt || this.greenView ? '' : 'none';
+    $('btnSlope').classList.toggle('on', !!this.slopeOn);
     // Wind never touches a rolling putt, so the wind card fades out while putting.
     document.querySelector('.wind-card')?.classList.toggle('muted', putt);
     // No putting from the crouched view: the pad hides until you stand back up.
