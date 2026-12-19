@@ -464,7 +464,7 @@ export function createUI(app) {
         <li><b>Club:</b> the game picks a club for you. Use ‹ › to change it. The white ring shows where a full swing lands (before wind).</li>
         <li><b>Swing:</b> tap SWING to start, tap again to set <b>power</b> (the ⛳ mark is the pin distance), then tap a third time as the marker comes back across the <b>green line</b> for accuracy.</li>
         <li><b>Mishits:</b> tapping early slices the ball right; late hooks it left. Overswinging past 100% adds distance but is risky.</li>
-        <li><b>Putting:</b> two taps: start, then power. Every cup is cut on a slope, so aim off the hole to play the break. The dots show the first part of it, white streaks slide downhill, and the colours show how steep it is: blue is flat, yellow is a good lean, red is steep. Tap Slope to hide or show the colours and grid.</li>
+        <li><b>Putting:</b> two taps: start, then power. Every cup is cut on a slope, so aim off the hole to play the break. The line of dots shows the first part of it, little white dots drift downhill, and the colours show how steep it is: blue is flat, yellow is a good lean, red is steep. Tap Slope to hide or show the colours and grid.</li>
         <li><b>Wind</b> is shown top right; the arrow points the way it blows relative to your view. The flag waves with it too.</li>
         <li><b>Lies:</b> rough and sand cost distance and accuracy. Water is a 1-stroke penalty with a drop; out of bounds means replay with a penalty.</li>
         <li><b>Coins:</b> earn coins for birdies, tournament finishes and match wins. Spend them on club upgrades, balls, trails and gear.</li>

@@ -1865,7 +1865,6 @@ export function buildSlopeArrows(hole) {
  * green (their bends are what make its hills and hollows read in 3D), a soft heat map under it
  * (blue flat -> red steep) and little dots that drift downhill, faster where it's steeper.
  */
-const UP = new THREE.Vector3(0, 1, 0);
 export function buildGreenGrid(hole) {
   const gr = hole.green;
   const R = Math.max(gr.a, gr.b) + 2.5;
@@ -1931,11 +1930,10 @@ export function buildGreenGrid(hole) {
   const lines = new THREE.Mesh(geo, lineMat);
   lines.renderOrder = 3;
 
-  // Flow streaks: short dashes that slide downhill, pointing the way the ball will fall.
-  const N = 260;
-  const dotGeo = new THREE.CircleGeometry(0.065, 10);
+  // Flow dots: round dots that drift downhill, faster where it's steeper.
+  const N = 220;
+  const dotGeo = new THREE.CircleGeometry(0.075, 16);
   dotGeo.rotateX(-Math.PI / 2);
-  dotGeo.scale(0.8, 1, 3.2);
   const dotMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.85, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -10 });
   // Dots right under the camera would read as big white blobs: fade them out up close.
   dotMat.onBeforeCompile = (sh) => {
@@ -2012,10 +2010,7 @@ export function buildGreenGrid(hole) {
         if (mag > 1e-5) { d.x -= (g.x / mag) * sp * dt; d.z -= (g.z / mag) * sp * dt; }
         const f = Math.sin(Math.PI * Math.min(1, d.age / d.life));
         v.set(d.x, hole.height(d.x, d.z) + GREEN_LIFT + 0.007, d.z);
-        // Streak along the fall line; longer where it's steeper.
-        if (mag > 1e-5) q.setFromAxisAngle(UP, Math.atan2(-g.x, -g.z));
-        const st = Math.min(1, mag / 0.04);
-        sc.set(0.5 + f * 0.6, 1, (0.4 + f * 0.6) * (0.6 + st * 0.9));
+        sc.setScalar(0.4 + f * 0.7);
         m4.compose(v, q, sc);
         dots.setMatrixAt(i, m4);
       }
