@@ -314,9 +314,12 @@ export function buildHole(course, index, pinCode = '', weather = null) {
 
   // ---- Pin ----
   // Candidates come in random order (from the round code). Round each one the local lean is
-  // eased out (pinFix: the mean slope over the 2 yards round the cup, blended away over 7
-  // yards); the first that then sits on a gentle spot (3 yards round the cup under ~2.8%)
-  // without steepening the green round it past 7.4% wins, else the best of the rest.
+  // set to a real, readable break (pinFix: the mean slope over the 3 yards round the cup is
+  // brought to `lean`, 1.6-2.8% like a tour pin, blended back to the green's own shape over
+  // 8.5 yards); the first that then sits on an even spot (3 yards round the cup no steeper than
+  // lean + 1.2%) without steepening the green round it past 7.4% wins, else the best of the rest.
+  // (The cup used to sit on a dead-flat spot, so putts inside ~25 ft hardly broke at all.)
+  const lean = range(pinRand, 0.016, 0.028);
   const pin = { x: green.x, z: green.z };
   {
     const gc = Math.cos(-green.rot), gs = Math.sin(-green.rot);
@@ -329,11 +332,16 @@ export function buildHole(course, index, pinCode = '', weather = null) {
         const g = reliefGrad(lx + Math.cos(an) * r, lz + Math.sin(an) * r);
         gx += g[0] / 17; gz += g[1] / 17;
       }
+      // Keep `lean` of it, downhill the way the ground already falls there (or the green's
+      // tilt, if the spot is flat).
+      let m = Math.hypot(gx, gz), ux = gx / (m || 1), uz = gz / (m || 1);
+      if (m < 0.004) { const tm = Math.hypot(green.tilt.x, green.tilt.z) || 1; ux = green.tilt.x / tm; uz = green.tilt.z / tm; }
+      gx -= ux * lean; gz -= uz * lean;
       // ...and the way it curves there (half the second derivatives), eased out with it.
       const e = 1.5, gxp = reliefGrad(lx + e, lz), gxm = reliefGrad(lx - e, lz), gzp = reliefGrad(lx, lz + e), gzm = reliefGrad(lx, lz - e);
       const hxx = (gxp[0] - gxm[0]) / (2 * e), hzz = (gzp[1] - gzm[1]) / (2 * e);
       const hxz = ((gxp[1] - gxm[1]) / (2 * e) + (gzp[0] - gzm[0]) / (2 * e)) / 2;
-      return { x: lx, z: lz, R: 8.5, gx, gz, hxx: hxx * 0.4, hxz: hxz * 0.8, hzz: hzz * 0.4 };
+      return { x: lx, z: lz, R: 8.5, gx, gz, hxx: hxx * 0.3, hxz: hxz * 0.6, hzz: hzz * 0.3 };
     };
     const judge = (lx, lz) => {
       let cup = 0, zone = 0;
@@ -358,7 +366,7 @@ export function buildHole(course, index, pinCode = '', weather = null) {
       const fix = fixFor(lx, lz);
       green.pinFix = fix;
       const { cup, zone } = judge(lx, lz);
-      const score = Math.max(0, cup - 0.028) * 3 + Math.max(0, zone - 0.073) * 3;
+      const score = Math.max(0, cup - lean - 0.012) * 3 + Math.max(0, zone - 0.073) * 3;
       if (score < bestS) { bestS = score; best = { c, fix, zone }; }
       if (score === 0) break;
     }

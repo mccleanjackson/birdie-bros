@@ -1,6 +1,6 @@
 // Offline support: precache every file the game needs, then serve from cache.
 // Bump VERSION whenever any file changes so phones pick up the update.
-const VERSION = 'birdie-bros-v14';
+const VERSION = 'birdie-bros-v15';
 const FILES = [
   './',
   'index.html',

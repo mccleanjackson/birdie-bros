@@ -1865,11 +1865,13 @@ export function buildSlopeArrows(hole) {
  * green (their bends are what make its hills and hollows read in 3D), a soft heat map under it
  * (blue flat -> red steep) and little dots that drift downhill, faster where it's steeper.
  */
+const UP = new THREE.Vector3(0, 1, 0);
 export function buildGreenGrid(hole) {
   const gr = hole.green;
   const R = Math.max(gr.a, gr.b) + 2.5;
   const onGreen = (x, z) => { const s = hole.surface(x, z); return s === S.GREEN || s === S.FRINGE; };
-  const steep = (x, z) => { const g = hole.grad(x, z); return Math.min(1, Math.hypot(g.x, g.z) / 0.07); };
+  // Colour scale: 0 flat, 1 at 5.5% and steeper (a 2-3% pin area reads green-yellow).
+  const steep = (x, z) => { const g = hole.grad(x, z); return Math.min(1, Math.hypot(g.x, g.z) / 0.055); };
   const c = new THREE.Color();
 
   // Grid lines: ribbons ~2 cm wide laid on the surface (sampled every 1/3 yard, finer than the
@@ -1929,10 +1931,11 @@ export function buildGreenGrid(hole) {
   const lines = new THREE.Mesh(geo, lineMat);
   lines.renderOrder = 3;
 
-  // Flow dots.
-  const N = 120;
-  const dotGeo = new THREE.CircleGeometry(0.05, 10);
+  // Flow streaks: short dashes that slide downhill, pointing the way the ball will fall.
+  const N = 260;
+  const dotGeo = new THREE.CircleGeometry(0.065, 10);
   dotGeo.rotateX(-Math.PI / 2);
+  dotGeo.scale(0.8, 1, 3.2);
   const dotMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.85, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -10 });
   // Dots right under the camera would read as big white blobs: fade them out up close.
   dotMat.onBeforeCompile = (sh) => {
@@ -1963,8 +1966,9 @@ export function buildGreenGrid(hole) {
   };
   for (let i = 0; i < N; i++) { const d = {}; respawn(d, true); ds.push(d); }
 
-  // Heat map: the green tinted by steepness, blue (flat) -> green -> yellow -> red (steep).
-  const HEAT = [[0, 0x2f80ed], [0.22, 0x27c4a8], [0.42, 0x6fd34a], [0.62, 0xffd21f], [0.8, 0xff8a1f], [1, 0xe8322b]].map(([t, h]) => [t, new THREE.Color(h)]);
+  // Heat map: the green tinted by steepness, blue (flat) -> cyan -> yellow -> red (steep). No
+  // green in the scale: it vanished against the grass right where most pins sit.
+  const HEAT = [[0, 0x2f6fed], [0.25, 0x22c8e8], [0.45, 0xfff04a], [0.65, 0xffb21f], [0.82, 0xff6a1f], [1, 0xe8322b]].map(([t, h]) => [t, new THREE.Color(h)]);
   const heat = (k, out) => {
     for (let i = 1; i < HEAT.length; i++) {
       if (k <= HEAT[i][0]) return out.copy(HEAT[i - 1][1]).lerp(HEAT[i][1], (k - HEAT[i - 1][0]) / (HEAT[i][0] - HEAT[i - 1][0]));
@@ -1981,7 +1985,7 @@ export function buildGreenGrid(hole) {
     hp.setXYZ(i, x, hole.height(x, z) + GREEN_LIFT + 0.003, z);
     heat(steep(x, z), c);
     const sf = hole.surface(x, z);
-    hcol.set([c.r, c.g, c.b, sf === S.GREEN ? 0.2 : sf === S.FRINGE ? 0.06 : 0], i * 4);
+    hcol.set([c.r, c.g, c.b, sf === S.GREEN ? 0.34 : sf === S.FRINGE ? 0.08 : 0], i * 4);
   }
   heatGeo.setAttribute('color', new THREE.BufferAttribute(hcol, 4));
   heatGeo.computeBoundingSphere();
@@ -2008,7 +2012,10 @@ export function buildGreenGrid(hole) {
         if (mag > 1e-5) { d.x -= (g.x / mag) * sp * dt; d.z -= (g.z / mag) * sp * dt; }
         const f = Math.sin(Math.PI * Math.min(1, d.age / d.life));
         v.set(d.x, hole.height(d.x, d.z) + GREEN_LIFT + 0.007, d.z);
-        sc.setScalar(0.4 + f * 0.8);
+        // Streak along the fall line; longer where it's steeper.
+        if (mag > 1e-5) q.setFromAxisAngle(UP, Math.atan2(-g.x, -g.z));
+        const st = Math.min(1, mag / 0.04);
+        sc.set(0.5 + f * 0.6, 1, (0.4 + f * 0.6) * (0.6 + st * 0.9));
         m4.compose(v, q, sc);
         dots.setMatrixAt(i, m4);
       }

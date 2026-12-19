@@ -52,7 +52,7 @@ test('leaderboard sorts by score to par and handles ties', () => {
 const allHoles = (code) => COURSES.flatMap((course) => course.holes.map((_, i) => ({ id: `${course.id} #${i + 1}`, h: buildHole(course, i, code) })));
 const slopeAt = (h, x, z) => { const g = h.grad(x, z); return Math.hypot(g.x, g.z); };
 
-test('greens have contours you can see but stay fair: max slope <= 8%, gentle round the pin', () => {
+test('greens have contours you can see but stay fair: max slope <= 8%, a real break round the pin', () => {
   for (const code of ['TEST', '1217', '0909']) {
     const ranges = {};
     for (const { id, h } of allHoles(code)) {
@@ -69,13 +69,17 @@ test('greens have contours you can see but stay fair: max slope <= 8%, gentle ro
       assert.ok(hi - lo >= 0.7, `${id} (${code}) green only rises ${(hi - lo).toFixed(2)} yd`);
       const course = id.split(' ')[0];
       (ranges[course] ||= []).push(hi - lo);
-      // The cup is cut on a gentle spot: nothing within 3 yards of it steeper than ~3%.
-      let pin = 0;
+      // The cup is cut on a fair but real slope: nothing within 3 yards of it steeper than ~4%,
+      // and enough lean right round it (over ~1.2%) that putts break.
+      let pin = 0, near = 0;
       for (const r of [0, 1, 2, 3]) for (let k = 0; k < 16; k++) {
         const a = (k / 16) * Math.PI * 2;
-        pin = Math.max(pin, slopeAt(h, h.pin.x + Math.cos(a) * r, h.pin.z + Math.sin(a) * r));
+        const s = slopeAt(h, h.pin.x + Math.cos(a) * r, h.pin.z + Math.sin(a) * r);
+        pin = Math.max(pin, s);
+        if (r === 1) near += s / 16;
       }
-      assert.ok(pin <= 0.035, `${id} (${code}) slope round the cup ${(pin * 100).toFixed(1)}%`);
+      assert.ok(pin <= 0.042, `${id} (${code}) slope round the cup ${(pin * 100).toFixed(1)}%`);
+      assert.ok(near >= 0.012, `${id} (${code}) the cup sits on a flat spot (${(near * 100).toFixed(1)}%)`);
       assert.ok(ellipseIn(gr, h.pin.x, h.pin.z) >= 3, `${id} (${code}) pin too near the edge`);
     }
     for (const [course, r] of Object.entries(ranges)) {
